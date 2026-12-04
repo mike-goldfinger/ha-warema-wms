@@ -28,11 +28,11 @@ from .const import (
     SUPPORTED_DEVICE_TYPES,
     DOMAIN,
     POS_UPDATE_INTERVAL,
-    SIGNAL_NEW_WEATHER_STATION,
+    SIGNAL_NEW_SENSOR,
     TOPIC_BLIND_POSITION_UPDATE,
     TOPIC_INIT_COMPLETION,
     TOPIC_SCANNED_DEVICES,
-    TOPIC_WEATHER_BROADCAST,
+    TOPIC_SENSOR_BROADCAST,
     WATCH_MOVING_INTERVAL,
 )
 from .pywarema.protocol import pos_hex_to_percent
@@ -84,17 +84,18 @@ class ConnectionQuality:
 
 
 @dataclass(frozen=True)
-class WeatherState:
-    """Immutable snapshot of a weather station broadcast."""
+class SensorState:
+    """Immutable snapshot of a sensor broadcast."""
 
     snr: int
     snr_hex: str
-    # None = the station has no such sensor (0xFF on the wire, issue #17).
-    temp: float | None  # degrees Celsius
-    wind: float | None  # m/s
-    lumen: int  # brightness (lux)
+    # None = the station has no such sensor (0xFF on the wire).
+    temp_outdoor: float | int | None  # degrees Celsius
+    wind: float | int | None  # m/s
+    photo1: float | int | None  # brightness channel 1 (raw/2)
+    dusk: int | None  # dusk channel (raw*2)
     rain: bool | None
-    battery: float | None  # percent
+    battery: float | int | None  # percent
 
 
 class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
@@ -124,10 +125,10 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
         self._discovery_lock = asyncio.Lock()
         # Initialize empty data dict (filled by _wms_callback)
         self.data: dict[int, BlindState] = {}
-        # Latest weather broadcast per station SNR (filled by _wms_callback).
+        # Latest sensor broadcast per sensor SNR (filled by _wms_callback).
         # Weather stations are not in CONF_DEVICES; their entities are created
-        # dynamically on the first broadcast via SIGNAL_NEW_WEATHER_STATION.
-        self.weather_data: dict[int, WeatherState] = {}
+        # dynamically on the first broadcast via SIGNAL_NEW_SENSOR.
+        self.sensor_data: dict[int, SensorState] = {}
         # Motor parameters read from block 38 + block 81 on startup.
         self.motor_params: dict[int, Any] = {}  # snr_int -> MotorParameters
         # Last on-demand link measurement per device (see the
@@ -685,22 +686,23 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
             self._scanned_devices = payload.get("devices", [])
             self.hass.loop.call_soon_threadsafe(self._scan_event.set)
 
-        elif topic == TOPIC_WEATHER_BROADCAST:
-            weather = payload.get("weather", {})
-            snr = weather.get("snr")
+        elif topic == TOPIC_SENSOR_BROADCAST:
+            sensor = payload.get("sensor", {})
+            snr = sensor.get("snr")
             if not snr:
                 return
-            state = WeatherState(
+            state = SensorState(
                 snr=snr,
-                snr_hex=weather.get("snr_hex", ""),
-                temp=weather.get("temp"),
-                wind=weather.get("wind"),
-                lumen=weather.get("lumen", 0),
-                rain=weather.get("rain"),
-                battery=weather.get("battery"),
+                snr_hex=sensor.get("snr_hex", ""),
+                temp_outdoor=sensor.get("temp_outdoor"),
+                wind=sensor.get("wind"),
+                photo1=sensor.get("photo1"),
+                dusk=sensor.get("dusk"),
+                rain=sensor.get("rain"),
+                battery=sensor.get("battery"),
             )
-            is_new = snr not in self.weather_data
-            self.weather_data = {**self.weather_data, snr: state}
+            is_new = snr not in self.sensor_data
+            self.sensor_data = {**self.sensor_data, snr: state}
 
             if is_new:
                 # Tell the sensor/binary_sensor platforms to create entities for
@@ -708,10 +710,10 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
                 self.hass.loop.call_soon_threadsafe(
                     async_dispatcher_send,
                     self.hass,
-                    f"{SIGNAL_NEW_WEATHER_STATION}_{self.entry.entry_id}",
+                    f"{SIGNAL_NEW_SENSOR}_{self.entry.entry_id}",
                     snr,
                 )
-            # Refresh existing weather entities with the new reading.
+            # Refresh existing sensor entities with the new reading.
             self.hass.loop.call_soon_threadsafe(self.async_update_listeners)
 
         elif topic == "wms-vb-rcv-scan-request":

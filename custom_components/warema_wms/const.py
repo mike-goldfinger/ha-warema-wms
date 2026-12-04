@@ -49,11 +49,11 @@ DEFAULT_NEW_NETWORK_CHANNEL = 24
 TOPIC_INIT_COMPLETION = "wms-vb-init-completion"
 TOPIC_BLIND_POSITION_UPDATE = "wms-vb-blind-position-update"
 TOPIC_SCANNED_DEVICES = "wms-vb-scanned-devices"
-TOPIC_WEATHER_BROADCAST = "wms-vb-rcv-weather-broadcast"
+TOPIC_SENSOR_BROADCAST = "wms-vb-rcv-sensor-broadcast"
 
-# Dispatcher signal fired when a previously unseen weather station broadcasts.
+# Dispatcher signal fired when a previously unseen sensor broadcasts.
 # Carries the station's integer SNR; formatted per config entry at use site.
-SIGNAL_NEW_WEATHER_STATION = f"{DOMAIN}_new_weather_station"
+SIGNAL_NEW_SENSOR = f"{DOMAIN}_new_sensor"
 
 # Device type table, platform routing and the tilt fallback set live in
 # pywarema.device_types (single source of truth, importable without HA).

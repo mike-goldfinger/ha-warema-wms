@@ -654,16 +654,124 @@ def _wms_trim(data: str) -> str:
     return data.strip()
 
 
-def _weather_half_steps(hex_byte: str) -> Optional[float]:
-    """Decode a weather-broadcast byte that counts in half steps.
+# ---------------------------------------------------------------------------
+# 7080 sensor values broadcast (0x70/0x80)
+# ---------------------------------------------------------------------------
+#
+# Frame: {r<SNR6>7080<mode><v0>...<v31>}
+# Payload is 33 bytes: 1 mode byte + 32 one-byte measurement slots.
+# 0xFF means "not available" / absent.
+#
+# The mode byte is an 8-bit LSB-first bitfield (bits 0..7 map to the
+# first 8 slots). Observed devices may send mode=0x00 even when values
+# are present, so parsing must not gate on mode bits.
 
-    Returns ``raw / 2`` or ``None`` when the byte is ``FF`` (sensor not
-    present) or missing.
-    """
-    hex_byte = hex_byte.upper()
-    if len(hex_byte) != 2 or hex_byte == "FF":
+# (slot_name, multiplier, divisor, offset)
+# Scaled value = raw * multiplier / divisor + offset
+SENSOR_VALUE_SLOTS = [
+    ("wind", 1, 2, 0),  # 0
+    ("photo1", 1, 2, 0),  # 1
+    ("photo2", 1, 2, 0),  # 2
+    ("photo3", 1, 2, 0),  # 3
+    ("photo4", 1, 2, 0),  # 4
+    ("dusk", 2, 1, 0),  # 5
+    ("battery", 1, 2, 0),  # 6
+    ("precipitation", 1, 1, 0),  # 7
+    ("temp_outdoor", 1, 2, -40),  # 8
+    ("temp_indoor", 1, 2, -40),  # 9
+    ("safety_contact", 1, 1, 0),  # 10
+    ("global_radiation", 10, 1, 0),  # 11
+    ("relative_humidity", 1, 2, 0),  # 12
+    ("wind_direction", 1, 1, 0),  # 13
+    ("air_pressure", 1, 2, 500),  # 14
+    ("state", 1, 1, 0),  # 15
+    ("co2", 10, 1, 0),  # 16
+    ("volume", 1, 2, 0),  # 17
+    ("acceleration", 1, 20, -6),  # 18
+    ("level", 1, 2, 0),  # 19
+    ("frequency_low", 1, 1, 0),  # 20
+    ("frequency_high", 1, 20, 0),  # 21
+    ("voltage_dc", 1, 1, 0),  # 22
+    ("voltage_ac", 2, 1, 0),  # 23
+    ("power_low", 1, 1, 0),  # 24
+    ("power_high", 1, 20, 0),  # 25
+    ("energy", 1, 100, 0),  # 26
+    ("pressure", 1, 10, 0),  # 27
+    ("reserve0", 1, 1, 0),  # 28
+    ("error_code", 1, 1, 0),  # 29
+    ("set_temp_indoor", 1, 2, -40),  # 30
+    ("reserve1", 1, 1, 0),  # 31
+]
+
+# Mode bits 0..7 are LSB-first and correspond to the first 8 slots only.
+SENSOR_MODE_BITS = {
+    "wind": 0,
+    "photo1": 1,
+    "photo2": 2,
+    "photo3": 3,
+    "photo4": 4,
+    "dusk": 5,
+    "battery": 6,
+    "precipitation": 7,
+}
+
+
+def _decode_sensor_value(raw: int, multiplier: int, divisor: int, offset: int):
+    """Scale a raw 7080 slot value. Returns None for absent (0xFF)."""
+    if raw == 0xFF:
         return None
-    return int(hex_byte, 16) / 2
+    value = raw * multiplier / divisor + offset
+    if value == int(value):
+        return int(value)
+    return value
+
+
+def decode_sensor_values_7080(payload_hex: str) -> dict:
+    """Decode a 7080 sensor-values payload.
+
+    ``payload_hex`` is the hex payload after the 4-char rcv_type (``7080``),
+    i.e. 66 chars = 33 bytes (mode + 32 slots). A trailing ``}`` must be
+    stripped by the caller. Short/malformed payloads are padded with
+    0xFF (absent) so partial frames do not raise.
+
+    Returns:
+      - mode: raw mode byte
+      - mode_bits: dict of the 8 named mode bits
+      - raw: slot_name -> raw byte (0..255)
+      - values: slot_name -> scaled value or None when absent
+      - present: slot_name -> bool
+    """
+    clean = payload_hex.strip()
+    if len(clean) % 2 != 0:
+        clean = clean + "0"
+    try:
+        payload = bytes.fromhex(clean)
+    except ValueError:
+        payload = b""
+    if len(payload) < 33:
+        payload = payload + bytes([0xFF]) * (33 - len(payload))
+    payload = payload[:33]
+
+    mode = payload[0]
+    raw = {}
+    values = {}
+    present = {}
+    for i, (name, mul, div, off) in enumerate(SENSOR_VALUE_SLOTS):
+        b = payload[1 + i]
+        raw[name] = b
+        present[name] = b != 0xFF
+        values[name] = _decode_sensor_value(b, mul, div, off)
+
+    mode_bits = {
+        name: bool(mode & (1 << bit)) for name, bit in SENSOR_MODE_BITS.items()
+    }
+    return {
+        "mode": mode,
+        "mode_bits": mode_bits,
+        "raw": raw,
+        "values": values,
+        "present": present,
+    }
 
 
 def decode_frame(raw: str) -> dict:
@@ -798,32 +906,30 @@ def decode_frame(raw: str) -> dict:
             params["unknown2"] = payload[18:26]
 
         elif rcv_type == "7080":
-            # Weather broadcast
-            msg_type = "weatherBroadcast"
-            params["unknown_1"] = payload[0:2]
-            # Byte 1: wind speed in 0.5 m/s steps (matches WMS Studio, issue #17).
-            # 0xFF = no wind sensor.
-            params["wind"] = _weather_half_steps(payload[2:4])
-            lumen_hi = payload[4:6]
-            lumen_lo = int(payload[12:14], 16)
-            if lumen_hi == "00":
-                params["lumen"] = lumen_lo * 2
-            else:
-                params["lumen"] = int(lumen_hi, 16) * lumen_lo * 2
-            params["unknown_2"] = payload[6:12]
-            # Byte 7: battery level in half-percent steps (0xC8 = 100 %,
-            # 0xC0 = 96 %). Verified against the values WMS Studio shows
-            # for the same frames (issue #17).
-            params["battery"] = _weather_half_steps(payload[14:16])
-            # Byte 8: rain flag. 0xFF = station has no rain sensor.
-            rain_raw = payload[16:18].upper()
-            params["rain"] = None if rain_raw in ("FF", "") else rain_raw == "C8"
-            # Byte 9: temperature, 0.5 °C steps with -35 °C offset.
-            # 0xFF = station has no temperature sensor (e.g. Wetterstation eco),
-            # previously decoded as a bogus 92.5 °C (issue #17).
-            temp_raw = _weather_half_steps(payload[18:20])
-            params["temp"] = None if temp_raw is None else temp_raw - 35
-            params["unknown_4"] = payload[20:]
+            # Sensor values broadcast (0x70/0x80).
+            # 33-byte payload: 1 mode byte + 32 one-byte slots; 0xFF = absent.
+            msg_type = "sensorBroadcast"
+            decoded = decode_sensor_values_7080(payload)
+            params["mode"] = decoded["mode"]
+            params["mode_bits"] = decoded["mode_bits"]
+            params["raw"] = decoded["raw"]
+            params["values"] = decoded["values"]
+            params["present"] = decoded["present"]
+
+            # Scaled convenience fields (None when the slot is absent / 0xFF).
+            values = decoded["values"]
+            params["wind"] = values["wind"]
+            params["photo1"] = values["photo1"]
+            params["photo2"] = values["photo2"]
+            params["photo3"] = values["photo3"]
+            params["photo4"] = values["photo4"]
+            params["dusk"] = values["dusk"]
+            params["battery"] = values["battery"]
+            precip = values["precipitation"]
+            params["precipitation"] = precip
+            params["rain"] = None if precip is None else precip > 0
+            params["temp_outdoor"] = values["temp_outdoor"]
+            params["temp_indoor"] = values["temp_indoor"]
 
         elif rcv_type == "8020":
             param_type = payload[0:8].upper()
