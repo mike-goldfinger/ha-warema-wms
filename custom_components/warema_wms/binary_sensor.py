@@ -23,7 +23,7 @@ from .const import (
     COVER_DEVICE_TYPES,
     CONF_DEVICES,
     DOMAIN,
-    SIGNAL_NEW_WEATHER_STATION,
+    SIGNAL_NEW_SENSOR,
 )
 from .coordinator import WaremaCoordinator
 
@@ -63,26 +63,26 @@ async def async_setup_entry(
         async_add_entities(entities)
         _LOGGER.info("Added %d Warema WMS binary sensor entities", len(entities))
 
-    # Weather stations broadcast unsolicited and are not in CONF_DEVICES, so
+    # Sensors broadcast unsolicited and are not in CONF_DEVICES, so
     # create their rain sensor dynamically on first sight (and for any station
     # that already broadcast before this platform set up).
     added_stations: set[int] = set()
 
     @callback
-    def _add_weather_station(snr: int) -> None:
+    def _add_sensor(snr: int) -> None:
         if snr in added_stations:
             return
         added_stations.add(snr)
-        async_add_entities([WaremaWeatherRainSensor(coordinator, snr, entry.entry_id)])
+        async_add_entities([WaremaRainSensor(coordinator, snr, entry.entry_id)])
 
-    for snr in coordinator.weather_data:
-        _add_weather_station(snr)
+    for snr in coordinator.sensor_data:
+        _add_sensor(snr)
 
     entry.async_on_unload(
         async_dispatcher_connect(
             hass,
-            f"{SIGNAL_NEW_WEATHER_STATION}_{entry.entry_id}",
-            _add_weather_station,
+            f"{SIGNAL_NEW_SENSOR}_{entry.entry_id}",
+            _add_sensor,
         )
     )
 
@@ -132,8 +132,8 @@ class WaremaWmsMovingSensor(CoordinatorEntity[WaremaCoordinator], BinarySensorEn
         return state.moving if state else False
 
 
-class WaremaWeatherRainSensor(CoordinatorEntity[WaremaCoordinator], BinarySensorEntity):
-    """Binary sensor: True when the weather station reports rain."""
+class WaremaRainSensor(CoordinatorEntity[WaremaCoordinator], BinarySensorEntity):
+    """Binary sensor: True when the sensor reports rain."""
 
     _attr_has_entity_name = True
     _attr_device_class = BinarySensorDeviceClass.MOISTURE
@@ -148,22 +148,22 @@ class WaremaWeatherRainSensor(CoordinatorEntity[WaremaCoordinator], BinarySensor
         self._snr = snr
         self._entry_id = entry_id
 
-        self._attr_translation_key = "weather_rain"
+        self._attr_translation_key = "sensor_rain"
         self._attr_icon = "mdi:weather-rainy"
-        self._attr_unique_id = f"{DOMAIN}_weather_{snr}_rain"
+        self._attr_unique_id = f"{DOMAIN}_sensor_{snr}_rain"
 
     def _get_state(self):
-        return self.coordinator.weather_data.get(self._snr)
+        return self.coordinator.sensor_data.get(self._snr)
 
     @property
     def device_info(self) -> DeviceInfo:
         state = self._get_state()
         snr_hex = state.snr_hex if state else ""
         return DeviceInfo(
-            identifiers={(DOMAIN, f"weather_{self._snr}")},
-            name=f"Weather station {self._snr}",
+            identifiers={(DOMAIN, f"sensor_{self._snr}")},
+            name=f"Sensor {self._snr}",
             manufacturer="Warema",
-            model="Weather station",
+            model="Sensor",
             serial_number=snr_hex or None,
         )
 

@@ -305,12 +305,17 @@ class WmsStick:
         self._scanned_devices: Dict[str, dict] = {}
         self._scan_in_progress = False
 
-        self._weather = {
+        self._sensor = {
             "snr": 0,
             "snr_hex": "000000",
-            "temp": None,
+            "temp_outdoor": None,
             "wind": None,
-            "lumen": 0,
+            "photo1": None,
+            "photo2": None,
+            "photo3": None,
+            "photo4": None,
+            "dusk": None,
+            "precipitation": None,
             "rain": None,
             "battery": None,
         }
@@ -1849,9 +1854,9 @@ class WmsStick:
         """Get a blind by snr, snr_hex, or name."""
         return self._get_blind(blind_id)
 
-    def get_weather(self) -> dict:
-        """Return the last received weather broadcast."""
-        return dict(self._weather)
+    def get_sensor(self) -> dict:
+        """Return the last received sensor broadcast."""
+        return dict(self._sensor)
 
     # -----------------------------------------------------------------------
     # Internal helpers
@@ -2313,24 +2318,29 @@ class WmsStick:
             return
 
         # Unsolicited messages
-        if msg_type == "weatherBroadcast":
-            self._weather.update(
+        if msg_type == "sensorBroadcast":
+            self._sensor.update(
                 {
                     "snr": msg["snr_num"],
                     "snr_hex": snr,
-                    "temp": params.get("temp"),
+                    "temp_outdoor": params.get("temp_outdoor"),
                     "wind": params.get("wind"),
-                    "lumen": params.get("lumen", 0),
+                    "photo1": params.get("photo1"),
+                    "photo2": params.get("photo2"),
+                    "photo3": params.get("photo3"),
+                    "photo4": params.get("photo4"),
+                    "dusk": params.get("dusk"),
                     "rain": params.get("rain"),
+                    "precipitation": params.get("precipitation"),
                     "battery": params.get("battery"),
                 }
             )
-            _LOGGER.debug("WmsStick: Weather: %s", self._weather)
+            _LOGGER.debug("WmsStick: Sensor: %s", self._sensor)
             self.callback(
                 None,
                 {
-                    "topic": "wms-vb-rcv-weather-broadcast",
-                    "payload": {"weather": dict(self._weather)},
+                    "topic": "wms-vb-rcv-sensor-broadcast",
+                    "payload": {"sensor": dict(self._sensor)},
                 },
             )
 

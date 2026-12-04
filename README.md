@@ -26,7 +26,7 @@
 - 🎪 **Valance control** — Awning valances as their own cover entities (open, close, stop, position)
 - 💡 **Light control** — WMS dimming actuators as dimmable light entities (brightness + on/off), switching plug receivers as on/off lights
 - 📊 **Real-time monitoring** — Position, angle, and motion detection sensors
-- 🌦️ **Weather station support** — Temperature, wind, brightness and rain sensors, auto-discovered from WMS weather-station broadcasts
+- 🌦️ **Sensor support** — Weather station values (temperature, wind, brightness, dusk and rain) exposed as sensor entities, auto-discovered from WMS sensor broadcasts
 - 🔦 **Identify button** — Briefly waves a blind so you can match an entity to the physical device
 - 📶 **Connection quality** — A button per device asks the stick to measure the radio link; link quality and signal strength for both directions show up as diagnostic sensors
 - 🔌 **USB auto-detection** — Plug in your Warema WMS Stick and go
@@ -141,12 +141,12 @@ no intermediate levels and is exposed as an on/off light:
 Plugs that were only ever paired to a handheld remote do not answer the
 network scan; add them via **Configure → Add a device by serial number**.
 
-### Weather stations (read-only)
+### Sensors (read-only)
 
-A WMS weather station (type **06**) is supported as a monitoring device: the
-integration listens for its broadcasts and exposes temperature, wind,
-brightness and rain sensors. Weather stations are not controllable and are not
-part of the device-selection wizard — see *Weather Station Entities* below.
+A WMS weather station (type **06**) is handled as a sensor device: the
+integration listens for its `7080` sensor broadcasts and exposes temperature, wind,
+brightness, dusk and rain sensor entities. These sensors are not controllable and are not
+part of the device-selection wizard — see *Sensor entities* below.
 
 ### Product types (auto-detected per device)
 
@@ -282,19 +282,20 @@ On an existing setup, dimmers are picked up via
 **Configure → Add new devices** (a fresh scan is needed; existing devices and
 entities are unaffected).
 
-### Weather Station Entities
+### Sensor entities
 
 If a WMS weather station (device type `06`) is on the network, its periodic
-broadcasts are decoded into a dedicated *Weather station &lt;SNR&gt;* device:
+sensor broadcasts are decoded into a dedicated *Sensor &lt;SNR&gt;* device:
 
 | Entity | Unit | Device class |
 |--------|------|--------------|
 | **Temperature** | °C | `temperature` |
 | **Wind speed** | m/s | `wind_speed` |
-| **Brightness** | lx | `illuminance` |
+| **Brightness** | — | — |
+| **Dusk** | — | — |
 | **Rain** | on/off | `moisture` |
 
-> Weather stations transmit unsolicited and are **not** part of the setup
+> Sensors transmit unsolicited and are **not** part of the setup
 > wizard. Their entities appear automatically once the first broadcast arrives
 > (usually within a few minutes of startup).
 
@@ -405,8 +406,8 @@ The WMS protocol uses ASCII frames over serial at 125,000 baud:
 {R06<snr>7050...}            → Wave / beckon (identify)
 ```
 
-Weather stations push their readings unsolicited as `7080` broadcasts, which the
-integration decodes into temperature, wind, brightness and rain.
+Sensors push their readings unsolicited as `7080` sensor broadcasts, which the
+integration decodes into temperature, wind, brightness, dusk, rain and other sensor values.
 
 Responses use prefixes: `{r`, `{a}`, `{g`, `{v`, `{f}`
 
