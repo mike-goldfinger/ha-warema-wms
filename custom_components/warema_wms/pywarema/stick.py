@@ -138,6 +138,22 @@ PROBE_FRAME_RETRY = 5
 # from burning ~3 s of serial airtime (6 attempts) every cycle.
 POS_POLL_RETRY = 1
 
+# A blind counts as travelling from the moment a move command is acknowledged
+# until a position poll reports it standing. If the polls go unanswered that
+# moment never comes, so "moving" needs an expiry of its own: after this many
+# seconds without any reply from the device the flag is dropped. Longer than
+# the longest silence seen on a motor that was in fact still answering (13 s
+# on a slat roof, issue #7).
+MOVING_REPLY_TIMEOUT = 20.0
+# Consecutive position polls (each including its retry) without an answer
+# after which a device is reported as not responding. With the 5 s poll
+# interval that is about a minute.
+POLL_FAILURES_NOT_RESPONDING = 12
+# A device's state is reported to the callback when it changes. On top of
+# that it is repeated at this interval even when nothing changed, so that a
+# consumer that lost or misapplied one report converges again by itself.
+STATE_REPORT_INTERVAL = 60.0
+
 # Size of the persistent motor-parameter block (block 38, addrs 0..495).
 BLOCK_38_SIZE = 496
 
@@ -201,6 +217,28 @@ class Blind:
     # many retries were spent and whether one is currently in flight.
     angle_range_attempts: int = 0
     angle_range_pending: bool = False
+    # Position of the last travel we commanded that has not been seen to end
+    # yet. A tilt-only command names this position instead of the last polled
+    # one: the frame always carries position and angle together, and a polled
+    # position that lags behind (mid-travel, or a missed final poll) would
+    # turn "only turn the slats" into a travel to wherever the blind was last
+    # seen. Cleared when a poll sent after the acknowledgement reports the
+    # blind standing, on stop, and when the command was never acknowledged.
+    move_target: int | None = None
+    # time.time() of the acknowledgement of that travel (comparable with
+    # WmsMessage.com_ts); None until then.
+    move_target_ack_ts: float | None = None
+    # time.monotonic() of the last frame this device answered (0 = never).
+    last_reply_ts: float = 0.0
+    # Consecutive position polls that ended without an answer.
+    poll_failures: int = 0
+    # False once POLL_FAILURES_NOT_RESPONDING polls in a row went unanswered.
+    responding: bool = True
+    # Set while the "moving" expiry has fired and no reply has come in since,
+    # so the warning is logged once per silence, not every watch interval.
+    moving_expired: bool = False
+    # time.monotonic() of the last state report to the callback.
+    last_report_ts: float = 0.0
 
 
 class WmsMessage:
@@ -241,6 +279,11 @@ class WmsMessage:
         # A superseded message is not retried after a timeout and its late
         # reply must not update the device state - see issue #7.
         self.superseded = False
+        # Timeout timer of the attempt that is currently in flight. It
+        # belongs to the message, not to the stick: a timer that outlives its
+        # message must not be able to abort whichever message is in flight
+        # by the time it fires.
+        self.timer: Optional[threading.Timer] = None
 
     def apply_radio_mode(self, radio_mode: str) -> None:
         """Re-address a default-mode unicast frame with another radio mode."""
@@ -298,9 +341,13 @@ class WmsStick:
 
         self._blinds: Dict[str, Blind] = {}  # keyed by snr_hex
         self._msg_queue: List[WmsMessage] = []
-        self._queue_lock = threading.Lock()
+        # Guards the queue AND the in-flight slot (_current_msg). Checking
+        # the slot, taking the next message and occupying the slot have to
+        # be one step: _process_queue is kicked from many timer threads.
+        # Re-entrant so helpers can be combined; on_end callbacks are always
+        # called with the lock released.
+        self._queue_lock = threading.RLock()
         self._current_msg: Optional[WmsMessage] = None
-        self._current_timeout_handle: Optional[threading.Timer] = None
 
         self._scanned_devices: Dict[str, dict] = {}
         self._scan_in_progress = False
@@ -362,9 +409,10 @@ class WmsStick:
         self._stop_event.set()
 
         # Cancel timers
-        if self._current_timeout_handle:
-            self._current_timeout_handle.cancel()
-            self._current_timeout_handle = None
+        with self._queue_lock:
+            current = self._current_msg
+        if current is not None and current.timer is not None:
+            current.timer.cancel()
         if self._pos_upd_timer:
             self._pos_upd_timer.cancel()
             self._pos_upd_timer = None
@@ -472,7 +520,10 @@ class WmsStick:
 
         def on_complete(error, msg_sent, msg_rcv):
             # error is "" (empty string) on success, "timeout" on timeout
+            if error == "timeout":
+                self._note_poll_failure(blind)
             if error != "timeout" and msg_rcv:
+                self._note_reply(blind)
                 p = msg_rcv.get("params", {})
                 # Log the raw state bytes: byte 0 and byte 1 are product-
                 # dependent, so their raw values (and the values they take at
@@ -506,6 +557,8 @@ class WmsStick:
                     valance_1=p.get("valance_1", blind.pos_current.valance_1),
                     valance_2=p.get("valance_2", blind.pos_current.valance_2),
                 )
+                if not new_pos.moving:
+                    self._clear_move_target(blind, poll_sent_ts=msg_sent.com_ts)
                 self._update_blind_pos(blind, new_pos)
                 # The motor just answered, so it is awake: a good moment to
                 # fetch its real tilt range if the startup read missed it
@@ -533,10 +586,10 @@ class WmsStick:
 
         Args:
             blind_id: snr, snr_hex, or name
-            position: 0-100 (0=open, 100=closed), or None to leave the
-                position unchanged. Needed for tilt-only actuators (e.g.
-                slat roofs) that have no position axis and reject a frame
-                that names one - see issue #7.
+            position: 0-100 (0=open, 100=closed), or None for "do not
+                travel" (a tilt-only command). The frame still has to name a
+                position; which one is resolved here - see
+                _position_for_tilt_only.
             angle: -100 to +100 (slat angle), or None to leave the slats alone
             on_complete: Optional callback(error, msg_sent, msg_rcv) called when
                          the motor acknowledges the command.
@@ -560,6 +613,14 @@ class WmsStick:
             )
             return
 
+        if position is None:
+            position = self._position_for_tilt_only(blind)
+        else:
+            # A travel of our own: remember where it is heading until it is
+            # seen to end, for tilt-only commands that arrive meanwhile.
+            blind.move_target = position
+            blind.move_target_ack_ts = None
+
         blind.pos_requested = BlindPosition(
             pos=blind.pos_current.pos if position is None else position,
             ang=blind.pos_current.ang if angle is None else angle,
@@ -581,7 +642,16 @@ class WmsStick:
             # "superseded" when a newer command replaced this one in flight.
             # A late reply to a superseded command must not touch the state
             # either: the newer command's reply is the one that counts.
+            if error == "timeout" and not msg_sent.superseded:
+                # Never acknowledged: the motor most likely did not get the
+                # command, so there is no travel whose target a later
+                # tilt-only command could safely name.
+                blind.move_target = None
+                blind.move_target_ack_ts = None
             if not error and not msg_sent.superseded:
+                self._note_reply(blind)
+                if blind.move_target is not None:
+                    blind.move_target_ack_ts = time.time()
                 # Optimistically adopt the commanded angle. The position poll
                 # cannot read the slat angle back (returns 0xFF while raised), so
                 # without this the tilt state would never reflect what we just
@@ -711,6 +781,9 @@ class WmsStick:
         # the old target. See _supersede_current_msg / issue #7.
         self._remove_queued_msgs(snr_hex=blind.snr_hex)
         self._supersede_current_msg(cmd="blindMoveToPos", snr_hex=blind.snr_hex)
+        # The travel ends here, wherever the blind is by now.
+        blind.move_target = None
+        blind.move_target_ack_ts = None
 
         msg = WmsMessage("blindStopMove", blind.snr, {})
         if on_complete:
@@ -1898,6 +1971,125 @@ class WmsStick:
                 return blind
         return None
 
+    def _position_for_tilt_only(self, blind: Blind) -> Optional[int]:
+        """Resolve the position a tilt-only command has to name.
+
+        A blindMoveToPos frame is one target state: position and angle
+        together. "Turn the slats, stay where you are" therefore needs a
+        position, and the choice matters:
+
+        - No position axis (slat roof): none (0xFF on the wire). Such a
+          motor rejects a frame that names a position - see issue #7.
+        - A travel of our own is still under way: its target. The blind
+          then finishes the travel and ends up with the new angle. Naming
+          the last *polled* position instead would stop it there, and after
+          a missed final poll it would even drive a blind that has arrived
+          back to the position it was last seen at.
+        - Otherwise: the last polled position.
+
+        Known limit: if someone interrupts our travel with a wall switch or
+        remote, the old target stays valid until the next poll reports the
+        blind standing (a few seconds at most).
+        """
+        if has_slat_roof_param_layout(blind.product_type):
+            return None
+        if blind.move_target is not None:
+            return blind.move_target
+        if blind.pos_current.pos >= 0:
+            return blind.pos_current.pos
+        _LOGGER.warning(
+            "WmsStick: tilt command for %s: position unknown, sending the "
+            "angle alone and requesting a position update",
+            blind.snr_hex,
+        )
+        self.blind_get_position(blind.snr_hex)
+        return None
+
+    @staticmethod
+    def _clear_move_target(blind: Blind, poll_sent_ts: Optional[float]) -> None:
+        """Forget the travel target once a poll shows the travel has ended.
+
+        Only a poll that was *sent* after the travel was acknowledged
+        counts: a poll that was already in flight when the command went out
+        reports the blind standing because it had not set off yet.
+        """
+        if blind.move_target is None or blind.move_target_ack_ts is None:
+            return
+        if poll_sent_ts is not None and poll_sent_ts > blind.move_target_ack_ts:
+            blind.move_target = None
+            blind.move_target_ack_ts = None
+
+    def _note_reply(self, blind: Blind) -> None:
+        """Record that the device just answered a frame."""
+        blind.last_reply_ts = time.monotonic()
+        blind.poll_failures = 0
+        blind.moving_expired = False
+        if not blind.responding:
+            blind.responding = True
+            _LOGGER.warning("WmsStick: %s is answering again", blind.snr_hex)
+            self._update_blind_pos(blind, blind.pos_current, force=True)
+
+    def _note_poll_failure(self, blind: Blind) -> None:
+        """Record a position poll that ended without an answer."""
+        blind.poll_failures += 1
+        if blind.responding and blind.poll_failures >= POLL_FAILURES_NOT_RESPONDING:
+            blind.responding = False
+            _LOGGER.warning(
+                "WmsStick: %s has not answered %d position polls in a row",
+                blind.snr_hex,
+                blind.poll_failures,
+            )
+            self._update_blind_pos(blind, blind.pos_current, force=True)
+
+    def _expire_moving(self, blind: Blind) -> bool:
+        """Drop "moving" when the device has been silent for too long.
+
+        "moving" is set when a move command is acknowledged and cleared by a
+        position poll that reports the blind standing. If those polls go
+        unanswered - radio silence, or a queue that is not being worked -
+        nothing would ever clear it, and anything waiting for the blind to
+        stop would wait forever. The check is purely time-based so that it
+        also catches the second case. The travel target is deliberately
+        kept: the blind may well still be travelling, we just cannot tell.
+
+        Returns True when the flag was dropped.
+        """
+        if not blind.pos_current.moving or blind.moving_expired:
+            return False
+        silent_for = time.monotonic() - blind.last_reply_ts
+        if silent_for < MOVING_REPLY_TIMEOUT:
+            return False
+        blind.moving_expired = True
+        with self._queue_lock:
+            queue_len = len(self._msg_queue)
+            current = self._current_msg
+        in_flight = "none"
+        if current is not None:
+            age = time.time() - current.com_ts if current.com_ts else 0.0
+            in_flight = f"{current.cmd} snr={current.snr} for {age:.1f} s"
+        _LOGGER.warning(
+            "WmsStick: %s still counted as moving but silent for %.0f s "
+            "(%d unanswered polls, %d queued, in flight: %s) - no longer "
+            "reporting it as moving",
+            blind.snr_hex,
+            silent_for,
+            blind.poll_failures,
+            queue_len,
+            in_flight,
+        )
+        current_pos = blind.pos_current
+        self._update_blind_pos(
+            blind,
+            BlindPosition(
+                pos=current_pos.pos,
+                ang=current_pos.ang,
+                moving=False,
+                valance_1=current_pos.valance_1,
+                valance_2=current_pos.valance_2,
+            ),
+        )
+        return True
+
     def _update_blind_pos(
         self, blind: Blind, new_pos: BlindPosition, force: bool = False
     ) -> None:
@@ -1908,9 +2100,17 @@ class WmsStick:
             new_pos: The new position.
             force: If True, fire callback even if position is unchanged.
                    Used for the initial position read (pos_current starts at -1).
+
+        An unchanged state is also reported once per STATE_REPORT_INTERVAL.
         """
-        if force or not new_pos.equals(blind.pos_current):
+        now = time.monotonic()
+        if (
+            force
+            or not new_pos.equals(blind.pos_current)
+            or now - blind.last_report_ts >= STATE_REPORT_INTERVAL
+        ):
             blind.pos_current = new_pos
+            blind.last_report_ts = now
             self.callback(
                 None,
                 {
@@ -1924,6 +2124,7 @@ class WmsStick:
                         "moving": blind.pos_current.moving,
                         "valance_1": blind.pos_current.valance_1,
                         "valance_2": blind.pos_current.valance_2,
+                        "responding": blind.responding,
                     },
                 },
             )
@@ -1973,10 +2174,11 @@ class WmsStick:
         "intermediate stop before continuing" of issue #7. Returns True when
         a message was marked.
         """
-        msg = self._current_msg
-        if msg is None or msg.superseded or msg.cmd != cmd or msg.snr != snr_hex:
-            return False
-        msg.superseded = True
+        with self._queue_lock:
+            msg = self._current_msg
+            if msg is None or msg.superseded or msg.cmd != cmd or msg.snr != snr_hex:
+                return False
+            msg.superseded = True
         _LOGGER.debug(
             "WmsStick: in-flight %s snr=%s superseded by a newer command",
             msg.cmd,
@@ -1985,17 +2187,24 @@ class WmsStick:
         return True
 
     def _has_queued_msg(self, cmd: str, snr_hex: str = None) -> bool:
-        """Check if a message with the given cmd and optional snr_hex is queued.
+        """Check if a message with the given cmd and optional snr_hex is pending.
+
+        Pending means waiting in the queue or in flight (sent, reply or
+        timeout outstanding). Counting only the queue let the pollers add a
+        second poll for a device while the first was still on the air.
 
         Args:
             cmd: Command type to check (e.g., "blindGetPos")
             snr_hex: Optional SNR hex to match. If None, matches any SNR.
 
         Returns:
-            True if a matching message is found in the queue.
+            True if a matching message is queued or in flight.
         """
         with self._queue_lock:
-            for msg in self._msg_queue:
+            pending = list(self._msg_queue)
+            if self._current_msg is not None:
+                pending.append(self._current_msg)
+            for msg in pending:
                 if msg.cmd == cmd:
                     if snr_hex is None or msg.snr == snr_hex:
                         return True
@@ -2084,6 +2293,8 @@ class WmsStick:
         if self._watch_moving_interval >= 0.1:
             # Execute immediately (matching JS behavior: doWatchMovingBlinds())
             for blind in list(self._blinds.values()):
+                if self._expire_moving(blind):
+                    continue
                 # Only query if moving AND not already queued (avoid duplicates)
                 if blind.pos_current.moving and not self._has_queued_msg(
                     "blindGetPos", blind.snr_hex
@@ -2285,31 +2496,35 @@ class WmsStick:
         snr = msg["snr"]
         params = msg["params"]
 
-        # Check if this is the expected response for the current command
-        if (
-            self._current_msg is not None
-            and self._current_msg.stick_cmd.get("expect")
-            and self._current_msg.stick_cmd["expect"]["msg_type"] == msg_type
-            and (
-                self._current_msg.stick_cmd["expect"]["snr"] is None
-                or self._current_msg.stick_cmd["expect"]["snr"] == snr
+        # Check if this is the expected response for the current command.
+        # Matching and taking the message out of the slot is one step under
+        # the lock, so a timeout firing at the same moment cannot also claim
+        # it; the timer and on_end are dealt with afterwards, lock released.
+        with self._queue_lock:
+            current = self._current_msg
+            expect = current.stick_cmd.get("expect") if current is not None else None
+            answered = bool(
+                expect
+                and expect["msg_type"] == msg_type
+                and (expect["snr"] is None or expect["snr"] == snr)
             )
-        ):
+            if answered:
+                self._current_msg = None
+        if answered:
             _LOGGER.debug("WmsStick: Received expected response: %s", msg_type)
-            # Cancel timeout
-            if self._current_timeout_handle:
-                self._current_timeout_handle.cancel()
-                self._current_timeout_handle = None
+            if current.timer is not None:
+                current.timer.cancel()
+                current.timer = None
 
-            if self._current_msg.on_end:
+            if current.on_end:
                 try:
-                    self._current_msg.on_end("", self._current_msg, msg)
+                    current.on_end("", current, msg)
                 except Exception as exc:  # pylint: disable=broad-except
                     _LOGGER.exception("WmsStick: on_end callback error: %s", exc)
 
-            delay = self._current_msg.delay_after
-            self._current_msg = None
-            threading.Timer(delay + DELAY_MSG_PROC, self._process_queue).start()
+            threading.Timer(
+                current.delay_after + DELAY_MSG_PROC, self._process_queue
+            ).start()
             return
 
         # Unsolicited messages
@@ -2409,11 +2624,7 @@ class WmsStick:
                 "WmsStick: Unexpected message: %s snr=%s (waiting for: %s)",
                 msg_type,
                 snr,
-                (
-                    self._current_msg.stick_cmd["expect"]["msg_type"]
-                    if self._current_msg
-                    else "none"
-                ),
+                expect["msg_type"] if expect else "none",
             )
 
     # -----------------------------------------------------------------------
@@ -2441,25 +2652,25 @@ class WmsStick:
             # Port is being reopened; _reconnect_serial resumes the queue.
             return
 
-        if self._current_msg is not None:
-            _LOGGER.debug(
-                "WmsStick: Queue busy, waiting for: %s",
-                self._current_msg.stick_cmd.get("expect", {}).get("msg_type", "?"),
-            )
-            return
-
         with self._queue_lock:
+            if self._current_msg is not None:
+                _LOGGER.debug(
+                    "WmsStick: Queue busy, waiting for: %s",
+                    self._current_msg.stick_cmd.get("expect", {}).get("msg_type", "?"),
+                )
+                return
             if not self._msg_queue:
                 return
-            self._current_msg = self._msg_queue.pop(0)
+            msg = self._msg_queue.pop(0)
+            self._current_msg = msg
+            msg.com_ts = time.time()
+            # The timer belongs to this message and is passed the message:
+            # should it fire after the message has left the slot, it finds
+            # that out and does nothing (see _on_timeout).
+            timer = threading.Timer(msg.timeout, lambda: self._on_timeout(msg))
+            timer.daemon = True
+            msg.timer = timer
 
-        # Keep a local reference so the rest of this function is race-safe.
-        # The reader thread can set self._current_msg = None at any time after
-        # _send_frame returns (a fast device response arrives within
-        # microseconds), so we must NOT read self._current_msg.timeout etc.
-        # after sending.
-        msg = self._current_msg
-        msg.com_ts = time.time()
         frame = msg.stick_cmd.get("cmd", "")
         _LOGGER.debug(
             "WmsStick: Sending %s snr=%s frame=%s",
@@ -2467,7 +2678,9 @@ class WmsStick:
             msg.snr,
             frame,
         )
-        timeout = msg.timeout
+        # Started before the frame goes out: a reply can arrive within
+        # microseconds of the write, and it has to find a timer it can cancel.
+        timer.start()
 
         if not self._send_frame(frame) and (
             self._reconnecting or self._reconnect_event.is_set()
@@ -2475,70 +2688,64 @@ class WmsStick:
             # Link is down but a reconnect is under way: keep the message at
             # the head of the queue; the reconnect restarts queue processing
             # once the port is back.  Without a reconnect (port gone for
-            # good) the message runs into the normal timeout/retry path below.
-            if self._current_msg is msg:
-                self._current_msg = None
+            # good) the message runs into the normal timeout/retry path.
+            timer.cancel()
             with self._queue_lock:
-                self._msg_queue.insert(0, msg)
-            return
+                if self._current_msg is msg:
+                    self._current_msg = None
+                    msg.timer = None
+                    self._msg_queue.insert(0, msg)
 
-        # Set timeout - guard the assignment in case the response already
-        # consumed the message and cleared the slot before we get here.
-        if self._current_msg is msg:
-            self._current_timeout_handle = threading.Timer(timeout, self._on_timeout)
-            self._current_timeout_handle.daemon = True
-            self._current_timeout_handle.start()
+    def _on_timeout(self, msg: Optional[WmsMessage] = None) -> None:
+        """Handle the timeout of the message in flight.
 
-    def _on_timeout(self) -> None:
-        """Handle command timeout."""
-        if self._current_msg is None:
-            return
+        Args:
+            msg: The message whose timer fired. A timer whose message is no
+                longer in flight (it was answered in the meantime) is
+                ignored. ``None`` means "whatever is in flight".
+        """
+        with self._queue_lock:
+            current = self._current_msg
+            if current is None or (msg is not None and current is not msg):
+                return
+            msg = current
+            self._current_msg = None
+            msg.timer = None
+            retry_left = msg.retry
+            retrying = not msg.superseded and msg.retry > 0
+            if retrying:
+                # Retry: decrement counter and re-enqueue. A priority message
+                # (user command) keeps its place at the head of the queue; a
+                # retry appended behind the background polls would only be
+                # re-sent after every other device had been polled - see
+                # issue #7.
+                msg.retry -= 1
+                self._enqueue(msg, priority=msg.priority)
 
-        msg = self._current_msg
         _LOGGER.info(
             "WmsStick: Timeout for %s snr=%s (retry=%d)",
             msg.cmd,
             msg.snr,
-            msg.retry,
+            retry_left,
         )
 
-        if msg.superseded:
-            # A newer command for this device is already queued; retrying
-            # this one would deliver the stale target after the new one.
-            _LOGGER.debug(
-                "WmsStick: dropping superseded %s snr=%s after timeout",
-                msg.cmd,
-                msg.snr,
-            )
+        if not retrying:
+            # Out of retries, or superseded: a newer command for this device
+            # is already queued, and retrying this one would deliver the
+            # stale target after the new one.
+            reason = "superseded" if msg.superseded else "timeout"
+            if msg.superseded:
+                _LOGGER.debug(
+                    "WmsStick: dropping superseded %s snr=%s after timeout",
+                    msg.cmd,
+                    msg.snr,
+                )
             if msg.on_end:
                 try:
-                    msg.on_end("superseded", msg, None)
+                    msg.on_end(reason, msg, None)
                 except Exception as exc:  # pylint: disable=broad-except
                     _LOGGER.exception(
-                        "WmsStick: on_end superseded callback error: %s", exc
+                        "WmsStick: on_end %s callback error: %s", reason, exc
                     )
-            self._current_msg = None
-            self._current_timeout_handle = None
-        elif msg.retry > 0:
-            # Retry: decrement counter and re-enqueue. A priority message
-            # (user command) keeps its place at the head of the queue; until
-            # now the retry was appended behind the background polls, so a
-            # command to a slow-to-answer motor was only re-sent after every
-            # other device had been polled - see issue #7.
-            msg.retry -= 1
-            self._current_msg = None
-            self._current_timeout_handle = None
-            self._enqueue(msg, priority=msg.priority)
-        else:
-            # No more retries
-            if msg.on_end:
-                try:
-                    msg.on_end("timeout", msg, None)
-                except Exception as exc:  # pylint: disable=broad-except
-                    _LOGGER.exception(
-                        "WmsStick: on_end timeout callback error: %s", exc
-                    )
-            self._current_msg = None
-            self._current_timeout_handle = None
 
         threading.Timer(DELAY_MSG_PROC, self._process_queue).start()

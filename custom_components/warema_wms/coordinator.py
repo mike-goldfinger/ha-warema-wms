@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -51,6 +51,9 @@ class BlindState:
     moving: bool
     valance_1: int | None = None  # 0-100%, or None if not present
     valance_2: int | None = None  # 0-100%, or None if not present
+    # False once the device has left a run of position polls unanswered; the
+    # other fields then show the last state it reported.
+    responding: bool = True
 
     def __eq__(self, other: Any) -> bool:
         """Compare two BlindState objects for equality."""
@@ -64,6 +67,7 @@ class BlindState:
             and self.moving == other.moving
             and self.valance_1 == other.valance_1
             and self.valance_2 == other.valance_2
+            and self.responding == other.responding
         )
 
 
@@ -530,20 +534,22 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
     def set_valance(
         self,
         snr: int,
-        position: int,
+        position: int | None,
         valance_1: int | None = None,
         valance_2: int | None = None,
     ) -> None:
         """Move a valance, carrying the cover position it belongs to.
 
         One frame is a single target state covering every axis, so a valance
-        command always states where the cover should be as well. Pass the
-        position the cover is already at to move the valance alone. The slat
-        angle is masked (left untouched).
+        command always states where the cover should be as well. Pass None
+        to move the valance alone: the stick then names the position the
+        cover is at, or is travelling to. The slat angle is masked (left
+        untouched).
 
         Args:
             snr: Integer serial number of the blind.
-            position: 0-100 WMS cover position sent alongside the valance.
+            position: 0-100 WMS cover position sent alongside the valance,
+                or None to leave the cover where it is (or is heading).
             valance_1: 0-100 valance position, or None to leave it alone.
             valance_2: second valance channel, same convention.
         """
@@ -658,9 +664,7 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
                 else None
             )
 
-            # Build new data dict by copying current data and updating this SNR
-            new_data = dict(self.data or {})
-            new_data[snr] = BlindState(
+            state = BlindState(
                 snr=snr,
                 snr_hex=snr_hex,
                 position=position,
@@ -668,16 +672,21 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
                 moving=moving,
                 valance_1=valance_1,
                 valance_2=valance_2,
+                responding=payload.get("responding", True),
             )
 
-            # Update coordinator data (thread-safe).
-            # NOTE: async_set_updated_data is a synchronous @callback in HA, NOT a
-            # coroutine. It must be scheduled on the event loop with
-            # call_soon_threadsafe so that async_update_listeners() ->
-            # _handle_coordinator_update() -> async_write_ha_state() all run in the
-            # event-loop thread. Using run_coroutine_threadsafe here would execute
-            # the callback in this reader thread (wrong thread) and silently fail.
-            self.hass.loop.call_soon_threadsafe(self.async_set_updated_data, new_data)
+            # Hand over only this device's new state; merging it into
+            # self.data happens on the event loop (_async_apply_blind_state).
+            # Building the merged dict here, in the stick's thread, loses
+            # updates: when two devices report before the loop has applied
+            # the first, the second copy still holds the first device's old
+            # state and overwrites the new one. The stick only reports
+            # changes, so the stale state then stayed until the next command.
+            #
+            # NOTE: the target is a synchronous @callback and must run in
+            # the event-loop thread (it ends in async_write_ha_state()), hence
+            # call_soon_threadsafe and not run_coroutine_threadsafe.
+            self.hass.loop.call_soon_threadsafe(self._async_apply_blind_state, state)
 
         elif topic == TOPIC_SCANNED_DEVICES:
             # Scan results are consumed via self._scanned_devices + the
@@ -719,3 +728,12 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
 
         elif topic == "wms-vb-rcv-wave-request":
             _LOGGER.debug("WMS wave request from SNR %s", payload.get("snr"))
+
+    @callback
+    def _async_apply_blind_state(self, state: BlindState) -> None:
+        """Merge one device's new state into the coordinator data.
+
+        Runs on the event loop, so reading self.data and replacing it cannot
+        interleave with another update.
+        """
+        self.async_set_updated_data({**(self.data or {}), state.snr: state})
