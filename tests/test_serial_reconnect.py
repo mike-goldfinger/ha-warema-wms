@@ -61,13 +61,14 @@ class TimerSpy:
     def __init__(self, delay, callback):
         self.delay = delay
         self.callback = callback
+        self.cancelled = False
         self.__class__.instances.append(self)
 
     def start(self):
         pass
 
     def cancel(self):
-        pass
+        self.cancelled = True
 
 
 def _message(cmd="blindGetPos"):
@@ -136,7 +137,10 @@ class TestSerialFailures(unittest.TestCase):
         self.assertIsNone(self.stick._current_msg)
         self.assertEqual(self.stick._msg_queue, [msg])
         self.assertTrue(self.stick._reconnect_event.is_set())
-        self.assertEqual(TimerSpy.instances, [])
+        # The message's timeout timer is started before the write (so a fast
+        # reply finds it); on a failed write it must not be left running.
+        self.assertTrue(all(t.cancelled for t in TimerSpy.instances))
+        self.assertIsNone(msg.timer)
 
     def test_queue_waits_while_reconnect_pending(self):
         self.stick._serial = FakeSerial()

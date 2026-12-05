@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 ### Added
+- **`responding` attribute on covers.** `false` once a motor has left about
+  a minute of position polls unanswered; position and tilt then show its
+  last known state. A warning is logged when it stops and when it starts
+  answering again.
 - **"Invert tilt" per device.** The options menu's display-direction step now
   also offers *Invert tilt*. The tilt direction is chosen per product
   (venetian blinds close towards the maximum slat angle, a slat roof towards
@@ -52,6 +56,41 @@ All notable changes to this project will be documented in this file.
   diagnostic `sensor` entity. (issue #17)
 
 ### Fixed
+- **A blind could stay "moving" for hours, and positions jumped back during
+  travel.** When two devices reported a new state at almost the same moment,
+  the second report overwrote the first one with that device's previous
+  state. A blind that had just reported "standing" was thrown back to
+  "moving" and stayed there until its next command, because the stick only
+  reports changes. With several blinds travelling at once this happened many
+  times a day, mostly unnoticed as a position briefly jumping back
+  (86 → 89 → 86). The reports are now merged one after the other. In
+  addition every device's state is repeated once a minute even when
+  unchanged, so a state that did go wrong corrects itself.
+- **A tilt command could move the blind.** A tilt command has to name a
+  position as well, and it named the last position the blind had reported.
+  Sent while the blind was still travelling, that stopped it right there
+  (e.g. at 72 % instead of closed); sent after a travel whose last report
+  was missed, it drove a closed blind back up by one percent. A tilt command
+  now names the target of the travel that is under way, so the blind
+  finishes its travel and ends up with the new slat angle. The same applies
+  to valance commands. Standing blinds and slat roofs behave as before.
+- **"moving" now expires.** If a blind counted as moving does not answer
+  for 20 seconds it is no longer reported as moving, and a warning with
+  some queue diagnostics is logged. Until now "moving" stayed on for as
+  long as the position polls went unanswered, and automations waiting for
+  the blind to stop ran into their timeout.
+- **Command queue: two races fixed.** Two timer threads could both find the
+  queue idle and each send a message; the first one was then never
+  completed. And a timeout timer that outlived its message could abort
+  whichever message was in flight when it fired, which showed up as
+  sporadic timeouts for devices that had in fact answered. The check and
+  the hand-over are now one step, and each timeout belongs to its message.
+  The position pollers also no longer queue a second poll for a device
+  while one is still on the air.
+- **Covers showed "open" instead of "opening"/"closing" during a travel.**
+  The direction was dropped whenever another device reported between the
+  command and its acknowledgement. It is now kept until the cover's own
+  travel ends.
 - **Slat-roof tilt ran the wrong way and "100 %" was silently ignored.**
   Three findings from the v1.9.0-beta.3 test on a Lamaxa L50 (issue #7):
   - HA "0 % tilt" drove the roof fully *open* and "100 %" fully closed: a

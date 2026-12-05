@@ -22,6 +22,7 @@ Tilt convention:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from homeassistant.components.cover import (
@@ -310,6 +311,52 @@ def _tilt_inverted_for(product_type: int | None, invert_tilt: bool) -> bool:
     return has_slat_roof_param_layout(product_type) != bool(invert_tilt)
 
 
+# How long after a command an entity keeps its direction although the motor
+# has not reported "moving" yet. The acknowledgement normally takes a fraction
+# of a second, with retries a few seconds.
+_DIRECTION_GRACE_SECONDS = 5.0
+
+
+class _DirectionTracker:
+    """Decides when a cover's commanded direction (opening/closing) is over.
+
+    The motor reports only "moving", not which way, so the entity remembers
+    the direction of its last command. That memory must be dropped when the
+    travel ends - and only then. A coordinator update is delivered to every
+    entity, whichever device it is about: dropping the direction on any
+    update that finds the own device "not moving" loses it whenever another
+    device reports in the short gap between our command and its
+    acknowledgement, and the entity then shows "open" for the whole travel.
+    """
+
+    def __init__(self) -> None:
+        self._was_moving = False
+        self._commanded_at: float | None = None
+
+    def commanded(self) -> None:
+        """Note that a direction was just set by a command."""
+        self._commanded_at = time.monotonic()
+
+    def travel_ended(self, state) -> bool:
+        """Return True when the direction flags should be cleared now.
+
+        That is the case when the own device went from moving to standing,
+        or when it never started moving within the grace period (it was
+        already at the target, or the command got lost).
+        """
+        if state is None:
+            return False
+        was_moving, self._was_moving = self._was_moving, state.moving
+        if state.moving:
+            return False
+        if was_moving:
+            return True
+        return (
+            self._commanded_at is None
+            or time.monotonic() - self._commanded_at > _DIRECTION_GRACE_SECONDS
+        )
+
+
 class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
     """Representation of a Warema WMS blind as a HA Cover entity."""
 
@@ -384,6 +431,7 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         self._command_moving = False
         self._command_is_opening = False
         self._command_is_closing = False
+        self._direction = _DirectionTracker()
 
         # HA entity attributes
         self._attr_name = name
@@ -479,6 +527,7 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             # direction, i.e. close the roof - see issue #7.
             self._command_is_opening = True
             self._command_is_closing = False
+            self._direction.commanded()
             await self.async_open_cover_tilt()
             return
         _LOGGER.debug(
@@ -497,6 +546,7 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         self._command_moving = True
         self._command_is_opening = True
         self._command_is_closing = False
+        self._direction.commanded()
         self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
@@ -509,6 +559,7 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             # Tilt-only cover (slat roof): "close" closes the louvres.
             self._command_is_opening = False
             self._command_is_closing = True
+            self._direction.commanded()
             await self.async_close_cover_tilt()
             return
         _LOGGER.debug(
@@ -527,6 +578,7 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         self._command_moving = True
         self._command_is_opening = False
         self._command_is_closing = True
+        self._direction.commanded()
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
@@ -575,109 +627,69 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         else:
             self._command_is_opening = False
             self._command_is_closing = False
+        self._direction.commanded()
         self.async_write_ha_state()
 
-    def _position_for_tilt_command(self) -> int | None:
-        """Resolve the position to send alongside a tilt-only command.
-
-        Returns the current position when known, or ``None`` (the protocol's
-        "leave unchanged" sentinel) when it isn't. For a cover that has no
-        position axis at all (slat roofs), an unknown position is normal and
-        logged at debug level with no recovery attempt - polling will never
-        resolve it. For every other cover type, an unknown position is
-        unexpected: it's logged as a warning and a refresh is requested, but
-        the tilt command is still sent (with ``None``) rather than dropped,
-        so tilt keeps working even while the position catches up. See
-        issue #7.
-        """
-        state = self._get_blind_state()
-        if state and state.position >= 0:
-            return state.position
-        if not self._has_position_axis:
-            _LOGGER.debug(
-                "WaremaCover: tilt command SNR=%d: no position axis, "
-                "sending position=None",
-                self._snr,
-            )
-        else:
-            _LOGGER.warning(
-                "WaremaCover: tilt command SNR=%d: position unknown, "
-                "requesting update",
-                self._snr,
-            )
-            self.hass.async_create_background_task(
-                self.hass.async_add_executor_job(
-                    self.coordinator.get_position, self._snr
-                ),
-                f"{DOMAIN} tilt-command position refresh",
-            )
-        return None
-
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
-        """Open the tilt (HA tilt 100), position unchanged.
+        """Open the tilt (HA tilt 100) without starting a travel.
 
-        Mirrors the manufacturer's vnBlindSetPosition: the angle is sent via a
-        blindMoveToPos command carrying the *current* position, so only the
-        slats turn while the blind stays where it is. Which WMS angle end is
-        "open" depends on the hardware - see _tilt_inverted_for.
+        The angle is sent via a blindMoveToPos command, which always carries
+        a position as well. Which one is decided by the stick (position=None
+        here): the target of a travel that is still under way, otherwise the
+        position the blind is at - so only the slats turn. Which WMS angle
+        end is "open" depends on the hardware - see _tilt_inverted_for.
         """
-        position = self._position_for_tilt_command()
         wms_angle = _ha_tilt_to_wms_angle(100, self._tilt_inverted)
 
         _LOGGER.debug(
-            "WaremaCover: open_cover_tilt SNR=%d (%s) pos=%s angle=%+d",
+            "WaremaCover: open_cover_tilt SNR=%d (%s) angle=%+d",
             self._snr,
             self._snr_hex,
-            position,
             wms_angle,
         )
         await self.hass.async_add_executor_job(
-            self.coordinator.set_position, self._snr, position, wms_angle
+            self.coordinator.set_position, self._snr, None, wms_angle
         )
         self._command_moving = True
         self.async_write_ha_state()
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:
-        """Close the tilt (HA tilt 0), position unchanged."""
-        position = self._position_for_tilt_command()
+        """Close the tilt (HA tilt 0) without starting a travel."""
         wms_angle = _ha_tilt_to_wms_angle(0, self._tilt_inverted)
 
         _LOGGER.debug(
-            "WaremaCover: close_cover_tilt SNR=%d (%s) pos=%s angle=%+d",
+            "WaremaCover: close_cover_tilt SNR=%d (%s) angle=%+d",
             self._snr,
             self._snr_hex,
-            position,
             wms_angle,
         )
         await self.hass.async_add_executor_job(
-            self.coordinator.set_position, self._snr, position, wms_angle
+            self.coordinator.set_position, self._snr, None, wms_angle
         )
         self._command_moving = True
         self.async_write_ha_state()
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
-        """Set the slat angle at the current position (no position change).
+        """Set the slat angle without starting a travel.
 
-        HA tilt: 0-100 → WMS angle: -100 to +100. Sent via blindMoveToPos with
-        the current position unchanged, matching the manufacturer's
-        vnBlindSetPosition / vnBlindSlatTiltOver behaviour.
+        HA tilt: 0-100 → WMS angle: -100 to +100. Sent via blindMoveToPos;
+        the position it carries is resolved by the stick, see
+        async_open_cover_tilt.
         """
         ha_tilt = kwargs[ATTR_TILT_POSITION]
         wms_angle = _ha_tilt_to_wms_angle(ha_tilt, self._tilt_inverted)
-        position = self._position_for_tilt_command()
 
         _LOGGER.debug(
             "WaremaCover: set_cover_tilt_position SNR=%d (%s) ha_tilt=%d "
-            "wms_angle=%d pos=%s tilt_inverted=%s",
+            "wms_angle=%d tilt_inverted=%s",
             self._snr,
             self._snr_hex,
             ha_tilt,
             wms_angle,
-            position,
             self._tilt_inverted,
         )
         await self.hass.async_add_executor_job(
-            self.coordinator.set_position, self._snr, position, wms_angle
+            self.coordinator.set_position, self._snr, None, wms_angle
         )
         self._command_moving = True
         self.async_write_ha_state()
@@ -686,11 +698,10 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator.
 
-        Clears command flags when the actual state is updated.
+        Clears the command flags when this cover's travel has ended.
         """
         state = self._get_blind_state()
-        if state and not state.moving:
-            # Clear direction flags when movement stops
+        if self._direction.travel_ended(state):
             self._command_moving = False
             self._command_is_opening = False
             self._command_is_closing = False
@@ -716,6 +727,9 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             "wms_position": state.position if state else -1,
             "wms_angle": state.angle if state else 0,
             "moving": state.moving if state else False,
+            # False when the motor has left about a minute of position polls
+            # unanswered; position and tilt then show its last known state.
+            "responding": state.responding if state else True,
         }
 
 
@@ -767,6 +781,7 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
 
         self._command_is_opening = False
         self._command_is_closing = False
+        self._direction = _DirectionTracker()
 
     def _get_blind_state(self):
         """Get the current blind state from coordinator data."""
@@ -831,8 +846,9 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         """Send a valance target together with a cover position.
 
         The frame is one target state for every axis, so it has to name a
-        cover position. We send the position the cover is already at, which
-        leaves it where it is and moves only the valance.
+        cover position. The stick fills in the position the cover is at, or
+        the target of a travel that is still under way (position=None here),
+        which leaves the cover alone and moves only the valance.
 
         No cover position is refused. Verified on an awning (type 25): the
         motor never drags a lowered valance while the cover travels - it
@@ -856,7 +872,6 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
                 self.coordinator.get_position, self._snr
             )
             return False
-        position = state.position
 
         _LOGGER.debug(
             "WaremaValanceCover: SNR=%d (%s) valance_%d -> %d (cover pos=%d)",
@@ -864,11 +879,11 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             self._snr_hex,
             self._valance_num,
             wms_valance,
-            position,
+            state.position,
         )
         kwargs = {f"valance_{self._valance_num}": wms_valance}
         await self.hass.async_add_executor_job(
-            lambda: self.coordinator.set_valance(self._snr, position, **kwargs)
+            lambda: self.coordinator.set_valance(self._snr, None, **kwargs)
         )
         return True
 
@@ -878,6 +893,7 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             return
         self._command_is_opening = True
         self._command_is_closing = False
+        self._direction.commanded()
         self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
@@ -886,6 +902,7 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             return
         self._command_is_opening = False
         self._command_is_closing = True
+        self._direction.commanded()
         self.async_write_ha_state()
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
@@ -900,6 +917,7 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
         else:
             self._command_is_opening = False
             self._command_is_closing = False
+        self._direction.commanded()
         self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
@@ -918,7 +936,7 @@ class WaremaValanceCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
     def _handle_coordinator_update(self) -> None:
         """Clear direction flags once the motor reports it has stopped."""
         state = self._get_blind_state()
-        if state and not state.moving:
+        if self._direction.travel_ended(state):
             self._command_is_opening = False
             self._command_is_closing = False
         self.async_write_ha_state()
