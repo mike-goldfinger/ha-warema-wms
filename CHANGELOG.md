@@ -5,10 +5,6 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 ### Added
-- **`responding` attribute on covers.** `false` once a motor has left about
-  a minute of position polls unanswered; position and tilt then show its
-  last known state. A warning is logged when it stops and when it starts
-  answering again.
 - **"Invert tilt" per device.** The options menu's display-direction step now
   also offers *Invert tilt*. The tilt direction is chosen per product
   (venetian blinds close towards the maximum slat angle, a slat roof towards
@@ -54,6 +50,10 @@ All notable changes to this project will be documented in this file.
 - **Weather station battery sensor.** The weather broadcast carries the
   station's battery level (half-percent steps); it is now exposed as a
   diagnostic `sensor` entity. (issue #17)
+- **`responding` attribute on covers.** `false` once a motor has left about
+  a minute of position polls unanswered; position and tilt then show its
+  last known state. A warning is logged when it stops and when it starts
+  answering again.
 
 ### Fixed
 - **A blind could stay "moving" for hours, and positions jumped back during
