@@ -49,7 +49,7 @@
       },
       "firmware_params": {
         "title": "Motorparameter\n{device_name}",
-        "description": "Nur geänderte Felder werden an den Motor übertragen.",
+        "description": "Nur geänderte Felder werden an den Motor übertragen. Ein leeres Feld bleibt, wie es ist. Um einen Komfort- oder Abwesend-Wert auf „nicht gesetzt“ zurückzusetzen, ihn unter „Auf nicht gesetzt zurücksetzen“ ankreuzen.",
         "sections": {
           "manual": {
             "name": "Manuelle Bedienung",
@@ -127,6 +127,12 @@
               "motor_rotation": "Kehrt die Drehrichtung des Motors um; aktivieren wenn die Jalousie beim Befehl Runter hochfährt oder umgekehrt. Für eine reine Anzeige-Umkehr ohne Motoränderung: Optionen → „Anzeige: Positionsrichtung (Markisen)“."
             }
           }
+        },
+        "data": {
+          "reset_to_not_set": "Auf nicht gesetzt zurücksetzen"
+        },
+        "data_description": {
+          "reset_to_not_set": "Angekreuzte Werte werden am Gerät auf „nicht gesetzt“ zurückgesetzt, auch wenn oben ein Wert steht. Beim Kopieren von einem Gerät, bei dem sie nicht gesetzt sind, sind sie vorab angekreuzt; Häkchen entfernen, um die Werte des Zielgeräts zu behalten."
         }
       }
     },
@@ -167,6 +173,16 @@
     "button": {
       "identify": { "name": "Identifizieren" },
       "measure_connection_quality": { "name": "Verbindungsqualität messen" }
+    }
+  },
+  "selector": {
+    "reset_to_not_set": {
+      "options": {
+        "absent_angle": "Lamellenwinkel bei Status Abwesend",
+        "absent_position": "Position bei Status Abwesend",
+        "comfort_angle": "Lamellenwinkel Komfortposition",
+        "comfort_position": "Komfortposition"
+      }
     }
   }
 }

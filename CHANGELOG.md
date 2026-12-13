@@ -59,6 +59,14 @@ All notable changes to this project will be documented in this file.
   answering again.
 
 ### Fixed
+- **The motor-parameter dialog no longer writes fields nobody touched.**
+  Parameters the device has not set (raw `0xFF`, e.g. comfort and away
+  position on a plug receiver) were filled with fallback values in the form
+  and written on save. Such fields now stay empty, and an empty field is never
+  written. A comfort or away value can be returned to "not set" by ticking it
+  under "Reset to not set", which also repairs devices where earlier versions
+  wrote those values. When copying from a device that has them unset, they
+  are ticked in advance and can be unticked. (issue #35)
 - **A blind could stay "moving" for hours, and positions jumped back during
   travel.** When two devices reported a new state at almost the same moment,
   the second report overwrote the first one with that device's previous

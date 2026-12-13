@@ -1570,9 +1570,12 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
             None,
         )
         device_name = self._device_label(selected) if selected else ""
+        from .pywarema.protocol import suggested_motor_param_reset
+
+        reset = suggested_motor_param_reset(self._fw_current_params, prefill)
         return self.async_show_form(
             step_id="firmware_params",
-            data_schema=self._build_firmware_schema(prefill),
+            data_schema=self._build_firmware_schema(prefill, reset),
             errors=errors or {},
             description_placeholders={"device_name": device_name},
         )
@@ -1581,7 +1584,7 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Read current firmware parameters, present a form, write changes."""
-        from .pywarema.protocol import MotorParameters
+        from .pywarema.protocol import MOTOR_PARAM_FIELDS, diff_motor_parameters
 
         coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
         if coordinator is None or coordinator.stick is None:
@@ -1606,95 +1609,19 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                 flat[key] = value
 
         # Build a MotorParameters with only the changed fields and write.
-        # Every field is present in `flat` with either the current value (user
-        # left it alone) or a new value. We diff against the target baseline
-        # `_fw_current_params` and write only what actually changed.
+        # Numeric fields the device has not set (0xFF, read as None) are shown
+        # empty; an empty field is always left alone (issue #35). Resetting a
+        # comfort/away field to "not set" only happens when it is ticked in
+        # the reset list. Booleans always carry a value; for an unset one the
+        # form shows a fallback, which counts as untouched. The diff baseline
+        # is the target's own values `_fw_current_params`; `_fw_prefill`
+        # (target or copied source) is what the form showed.
         cur = self._fw_current_params
-        new = MotorParameters()
-
-        def diff_int(field_key, current_val):
-            v = flat.get(field_key)
-            if v is None:
-                return None
-            v = int(v)
-            return v if v != current_val else None
-
-        def diff_bool(field_key, current_val):
-            v = flat.get(field_key)
-            if v is None:
-                return None
-            b = bool(v)
-            return b if b != current_val else None
-
-        def diff_float(field_key, current_val):
-            v = flat.get(field_key)
-            if v is None:
-                return None
-            f = float(v)
-            return f if f != current_val else None
-
-        new.manual_position = diff_int(
-            "manual_position", cur.manual_position if cur else None
-        )
-        new.manual_angle = diff_int("manual_angle", cur.manual_angle if cur else None)
-        new.manual_dwell_time = diff_int(
-            "manual_dwell_time", cur.manual_dwell_time if cur else None
-        )
-        new.comfort_position = diff_int(
-            "comfort_position", cur.comfort_position if cur else None
-        )
-        new.comfort_angle = diff_int(
-            "comfort_angle", cur.comfort_angle if cur else None
-        )
-        new.comfort_auto_enabled = diff_bool(
-            "comfort_auto_enabled", cur.comfort_auto_enabled if cur else None
-        )
-        new.absent_position = diff_int(
-            "absent_position", cur.absent_position if cur else None
-        )
-        new.absent_angle = diff_int("absent_angle", cur.absent_angle if cur else None)
-        new.run_time_up = diff_int("run_time_up", cur.run_time_up if cur else None)
-        new.run_time_down = diff_int(
-            "run_time_down", cur.run_time_down if cur else None
-        )
-        new.calibration_up = diff_int(
-            "calibration_up", cur.calibration_up if cur else None
-        )
-        new.calibration_down = diff_int(
-            "calibration_down", cur.calibration_down if cur else None
-        )
-        new.tilting_time = diff_float("tilting_time", cur.tilting_time if cur else None)
-        new.min_angle = diff_int("min_angle", cur.min_angle if cur else None)
-        new.max_angle = diff_int("max_angle", cur.max_angle if cur else None)
-        new.tilting_steps = diff_int(
-            "tilting_steps", cur.tilting_steps if cur else None
-        )
-        new.motor_rotation = diff_bool(
-            "motor_rotation", cur.motor_rotation if cur else None
-        )
+        new = diff_motor_parameters(cur, self._fw_prefill, flat)
 
         # Nothing changed -> close the dialog without contacting the device.
-        if all(
-            v is None
-            for v in (
-                new.manual_position,
-                new.manual_angle,
-                new.manual_dwell_time,
-                new.comfort_position,
-                new.comfort_angle,
-                new.comfort_auto_enabled,
-                new.absent_position,
-                new.absent_angle,
-                new.run_time_up,
-                new.run_time_down,
-                new.calibration_up,
-                new.calibration_down,
-                new.tilting_time,
-                new.min_angle,
-                new.max_angle,
-                new.tilting_steps,
-                new.motor_rotation,
-            )
+        if not new.clear and all(
+            getattr(new, name) is None for name in MOTOR_PARAM_FIELDS
         ):
             return self.async_create_entry(
                 title="", data=dict(self.config_entry.options)
@@ -1709,16 +1636,26 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
 
     @staticmethod
-    def _build_firmware_schema(cur) -> vol.Schema:
+    def _build_firmware_schema(cur, reset: list[str] | None = None) -> vol.Schema:
         """Build the firmware-params form schema, prefilled from ``cur``.
 
         Numeric fields use ``NumberSelector`` in BOX mode (input fields, not
         sliders); booleans use a toggle. Related fields are grouped into
-        collapsible sections. All fields are ``vol.Required`` with their current
-        value as the default, so the user always sees the current state, edits
-        what they want, and the submit handler diffs to decide what to write.
-        ``cur`` may be the target's own values or a copied source device's values.
+        collapsible sections. Numbers are optional and pre-filled with the
+        device's value, or left empty when the device has none (0xFF); see
+        ``diff_motor_parameters`` for how the submit handler turns that into
+        writes. ``cur`` may be the target's own values or a copied source
+        device's values.
+
+        The reset list (MOTOR_PARAM_RESET_KEY) sits outside the sections so it
+        is always visible; ``reset`` pre-selects fields there (used when a copy
+        source has comfort/away values unset that the target has).
         """
+        from .pywarema.protocol import (
+            CLEARABLE_MOTOR_PARAMS,
+            MOTOR_PARAM_BOOL_FALLBACK,
+            MOTOR_PARAM_RESET_KEY,
+        )
 
         def num(lo, hi, step=1, unit=None) -> NumberSelector:
             config: dict[str, Any] = {
@@ -1733,8 +1670,23 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                 config["unit_of_measurement"] = unit
             return NumberSelector(NumberSelectorConfig(**config))
 
-        def dflt(value, fallback):
-            return value if value is not None else fallback
+        def opt(key: str):
+            """Optional number field, pre-filled only when the device has a value.
+
+            ``suggested_value`` (not ``default``) so an emptied field arrives
+            missing instead of being refilled, and an unset value stays empty.
+            """
+            value = getattr(cur, key)
+            if value is None:
+                return vol.Optional(key)
+            return vol.Optional(key, description={"suggested_value": value})
+
+        def flag(key: str):
+            """Boolean field; an unset value shows MOTOR_PARAM_BOOL_FALLBACK."""
+            value = getattr(cur, key)
+            return vol.Required(
+                key, default=MOTOR_PARAM_BOOL_FALLBACK[key] if value is None else value
+            )
 
         def sect(schema: dict) -> section:
             return section(vol.Schema(schema), {"collapsed": True})
@@ -1743,85 +1695,57 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
             {
                 vol.Required("manual"): sect(
                     {
-                        vol.Required(
-                            "manual_position",
-                            default=dflt(cur.manual_position, 100),
-                        ): num(0, 100, unit="%"),
-                        vol.Required(
-                            "manual_angle", default=dflt(cur.manual_angle, 0)
-                        ): num(0, 75, unit="°"),
-                        vol.Required(
-                            "manual_dwell_time",
-                            default=dflt(cur.manual_dwell_time, 0),
-                        ): num(0, 254),
+                        opt("manual_position"): num(0, 100, unit="%"),
+                        opt("manual_angle"): num(0, 75, unit="°"),
+                        opt("manual_dwell_time"): num(0, 254),
                     }
                 ),
                 vol.Required("comfort"): sect(
                     {
-                        vol.Required(
-                            "comfort_position",
-                            default=dflt(cur.comfort_position, 50),
-                        ): num(0, 100, unit="%"),
-                        vol.Required(
-                            "comfort_angle", default=dflt(cur.comfort_angle, 0)
-                        ): num(0, 75, unit="°"),
-                        vol.Required(
-                            "comfort_auto_enabled",
-                            default=dflt(cur.comfort_auto_enabled, True),
-                        ): BooleanSelector(),
+                        opt("comfort_position"): num(0, 100, unit="%"),
+                        opt("comfort_angle"): num(0, 75, unit="°"),
+                        flag("comfort_auto_enabled"): BooleanSelector(),
                     }
                 ),
                 vol.Required("absent"): sect(
                     {
-                        vol.Required(
-                            "absent_position",
-                            default=dflt(cur.absent_position, 95),
-                        ): num(0, 100, unit="%"),
-                        vol.Required(
-                            "absent_angle", default=dflt(cur.absent_angle, 75)
-                        ): num(0, 75, unit="°"),
+                        opt("absent_position"): num(0, 100, unit="%"),
+                        opt("absent_angle"): num(0, 75, unit="°"),
                     }
                 ),
                 vol.Required("travel"): sect(
                     {
-                        vol.Required(
-                            "run_time_up", default=dflt(cur.run_time_up, 90)
-                        ): num(0, 254, unit="s"),
-                        vol.Required(
-                            "run_time_down", default=dflt(cur.run_time_down, 90)
-                        ): num(0, 254, unit="s"),
-                        vol.Required(
-                            "calibration_up", default=dflt(cur.calibration_up, 3)
-                        ): num(0, 254, unit="s"),
-                        vol.Required(
-                            "calibration_down",
-                            default=dflt(cur.calibration_down, 1),
-                        ): num(0, 254, unit="s"),
+                        opt("run_time_up"): num(0, 254, unit="s"),
+                        opt("run_time_down"): num(0, 254, unit="s"),
+                        opt("calibration_up"): num(0, 254, unit="s"),
+                        opt("calibration_down"): num(0, 254, unit="s"),
                     }
                 ),
                 vol.Required("slats"): sect(
                     {
-                        vol.Required(
-                            "tilting_time", default=dflt(cur.tilting_time, 1.6)
-                        ): num(0, 50.8, step=0.2, unit="s"),
-                        vol.Required(
-                            "min_angle", default=dflt(cur.min_angle, -75)
-                        ): num(-127, 127, unit="°"),
-                        vol.Required("max_angle", default=dflt(cur.max_angle, 75)): num(
+                        opt("tilting_time"): num(0, 50.8, step=0.2, unit="s"),
+                        opt("min_angle"): num(-127, 127, unit="°"),
+                        opt("max_angle"): num(
                             -127, 127, unit="°"
                         ),
-                        vol.Required(
-                            "tilting_steps", default=dflt(cur.tilting_steps, 10)
-                        ): num(0, 254),
+                        opt("tilting_steps"): num(0, 254),
                     }
                 ),
                 vol.Required("misc"): sect(
                     {
-                        vol.Required(
-                            "motor_rotation",
-                            default=dflt(cur.motor_rotation, False),
-                        ): BooleanSelector(),
+                        flag("motor_rotation"): BooleanSelector(),
                     }
+                ),
+                vol.Optional(
+                    MOTOR_PARAM_RESET_KEY,
+                    description={"suggested_value": list(reset or [])},
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=sorted(CLEARABLE_MOTOR_PARAMS),
+                        multiple=True,
+                        mode=SelectSelectorMode.LIST,
+                        translation_key=MOTOR_PARAM_RESET_KEY,
+                    )
                 ),
             }
         )

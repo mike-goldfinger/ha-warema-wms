@@ -135,7 +135,7 @@
       },
       "firmware_params": {
         "title": "Motor parameters\n{device_name}",
-        "description": "Only changed fields are written to the motor.",
+        "description": "Only changed fields are written to the motor. An empty field is left as it is. To return a comfort or away value to \"not set\", tick it under \"Reset to not set\".",
         "sections": {
           "manual": {
             "name": "Manual operation",
@@ -213,6 +213,12 @@
               "motor_rotation": "Reverses the motor rotation direction; enable if the blind moves up on a Down command or vice versa. For a display-only reversal that does not change the motor, use Options → \"Display: position direction (awnings)\"."
             }
           }
+        },
+        "data": {
+          "reset_to_not_set": "Reset to not set"
+        },
+        "data_description": {
+          "reset_to_not_set": "Ticked values are returned to the device's \"not set\" state, even if a value is shown above. When copying from a device that has them unset, they are ticked in advance; untick them to keep the target's values."
         }
       }
     },
@@ -256,6 +262,16 @@
     "button": {
       "identify": { "name": "Identify" },
       "measure_connection_quality": { "name": "Measure connection quality" }
+    }
+  },
+  "selector": {
+    "reset_to_not_set": {
+      "options": {
+        "absent_angle": "Slat angle on Away status",
+        "absent_position": "Position on Away status",
+        "comfort_angle": "Comfort slat angle",
+        "comfort_position": "Comfort position"
+      }
     }
   }
 }

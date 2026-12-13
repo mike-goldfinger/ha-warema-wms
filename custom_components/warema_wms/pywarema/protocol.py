@@ -447,6 +447,118 @@ class MotorParameters:
     software_version: Optional[str] = None
     device_type_name: Optional[str] = None
 
+    # Write only: fields to reset to the device's "not set" state (0xFF).
+    # Restricted to CLEARABLE_MOTOR_PARAMS; any other name is ignored.
+    clear: frozenset[str] = frozenset()
+
+
+# Fields whose factory state on many devices is 0xFF ("not set") and that can
+# safely be returned to it: the comfort and away scenes. Run times, angles
+# limits etc. are always set, so 0xFF there would be a bogus value.
+CLEARABLE_MOTOR_PARAMS = frozenset(
+    {"comfort_position", "comfort_angle", "absent_position", "absent_angle"}
+)
+
+
+# ---------------------------------------------------------------------------
+# Motor-parameter form diff (used by the options flow)
+# ---------------------------------------------------------------------------
+
+# Every writable field of the motor-parameter form, with its value type.
+MOTOR_PARAM_FIELDS: dict[str, type] = {
+    "manual_position": int,
+    "manual_angle": int,
+    "manual_dwell_time": int,
+    "comfort_position": int,
+    "comfort_angle": int,
+    "comfort_auto_enabled": bool,
+    "absent_position": int,
+    "absent_angle": int,
+    "run_time_up": int,
+    "run_time_down": int,
+    "calibration_up": int,
+    "calibration_down": int,
+    "tilting_time": float,
+    "min_angle": int,
+    "max_angle": int,
+    "tilting_steps": int,
+    "motor_rotation": bool,
+}
+
+# What a boolean the device has not set is shown as. Submitting it unchanged
+# is not a change.
+MOTOR_PARAM_BOOL_FALLBACK: dict[str, bool] = {
+    "comfort_auto_enabled": True,
+    "motor_rotation": False,
+}
+
+
+# Form field (outside the sections) listing the CLEARABLE_MOTOR_PARAMS the
+# user wants reset to "not set". Resetting is only ever done on request: an
+# empty number field always means "leave alone" (issue #35).
+MOTOR_PARAM_RESET_KEY = "reset_to_not_set"
+
+
+def suggested_motor_param_reset(cur, prefill) -> list[str]:
+    """Clearable fields to pre-select for reset when copying from a device.
+
+    When the copy source has a comfort/away field unset and the target has a
+    value, an exact copy would reset it. That is offered, not done silently:
+    the options flow pre-selects these fields in the visible reset list and
+    the user can untick them. Empty when not copying (``prefill is cur``).
+    """
+    if cur is None or prefill is None or prefill is cur:
+        return []
+    return sorted(
+        name
+        for name in CLEARABLE_MOTOR_PARAMS
+        if getattr(prefill, name) is None and getattr(cur, name) is not None
+    )
+
+
+def diff_motor_parameters(cur, prefill, flat: dict):
+    """Turn the submitted form into a MotorParameters holding only real changes.
+
+    ``cur`` is the target device's own values (the diff baseline), ``prefill``
+    what the form was filled with (the target's or a copied source's values),
+    ``flat`` the submitted fields with sections flattened.
+
+    - A number field left empty (missing or None) is never written. Whether
+      the frontend sends the suggested value of a collapsed section or not,
+      the worst case is "nothing written".
+    - A comfort/away field listed under MOTOR_PARAM_RESET_KEY is reset to "not
+      set" (0xFF) if the target has a value; that wins over a value in the
+      field itself (which is normally just the pre-filled current value).
+    - A boolean the form showed as its fallback (because ``prefill`` had no
+      value) and that comes back unchanged is not written. Known limit: an
+      unset boolean cannot be set explicitly to its fallback value; toggle it
+      twice across two saves instead.
+    - Anything else is written if it differs from the target's value.
+    """
+    new = MotorParameters()
+    requested = set(flat.get(MOTOR_PARAM_RESET_KEY) or ()) & CLEARABLE_MOTOR_PARAMS
+    clear: set[str] = set()
+    for name, kind in MOTOR_PARAM_FIELDS.items():
+        current = getattr(cur, name) if cur is not None else None
+        shown = getattr(prefill, name) if prefill is not None else None
+        if name in requested:
+            if current is not None:
+                clear.add(name)
+            continue
+        value = flat.get(name)
+        if value is None:
+            continue
+        if kind is bool:
+            value = bool(value)
+            if shown is None and value == MOTOR_PARAM_BOOL_FALLBACK[name]:
+                continue
+        else:
+            value = kind(value)
+        if value != current:
+            setattr(new, name, value)
+    new.clear = frozenset(clear)
+    return new
+
 
 # ---------------------------------------------------------------------------
 # Frame encoding
