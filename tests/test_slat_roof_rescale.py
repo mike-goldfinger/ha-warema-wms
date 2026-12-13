@@ -101,7 +101,7 @@ class TestReadSlatRoofAngleRange(unittest.TestCase):
         return patch.object(self.stick, "mb8_read", side_effect=fake_mb8_read)
 
     def test_plausible_range_is_adopted(self):
-        # 82, 217 = the real minAngle/maxAngle bytes from issue #7 / Studio's
+        # 82, 217 = the real minAngle/maxAngle bytes from issue #7,
         # dataTypeId 292 ("angle-45+90").
         with self._mock_mb8_read(bytes([82, 217])):
             self.stick._read_slat_roof_angle_range(self.blind, timeout=1.0)

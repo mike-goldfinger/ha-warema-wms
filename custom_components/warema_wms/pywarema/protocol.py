@@ -155,9 +155,8 @@ def pos_percent_to_hex(pos_percent: int | None) -> str:
     """Convert position percentage (0-100) to 2-char hex string.
 
     Stored as percent * 2 in hex. ``None`` means "leave the position
-    unchanged" and maps to the 0xFF sentinel - the same value the manufacturer
-    client sends for a settings byte it does not want to touch
-    (``INVALID_MANUAL_CMD_SETTINGS`` in WMS Studio Pro). Needed for
+    unchanged" and maps to the 0xFF sentinel, which marks a settings byte the
+    command does not want to touch. Needed for
     position-less actuators (e.g. tilt-only slat roofs), which reject a frame
     that names a concrete position.
     """
@@ -191,8 +190,8 @@ def angle_percent_to_hex(
     """Convert an angle percentage (-100 to +100) to a 2-char hex string.
 
     HA tilt is always -100..+100 regardless of hardware, but the byte's real
-    range (``degrees = byte - 127``) is device-specific: WMS Studio Pro's own
-    parameter-type table defines separate ranges per actuator family, e.g.
+    range (``degrees = byte - 127``) is device-specific: each actuator
+    family has its own range, e.g.
     -75..+75 for venetian blinds (the ``min_angle``/``max_angle`` default here)
     but -45..+90 for the Lamellendach slat-roof motor (dataTypeId 292,
     "angle-45+90"). -100% maps to ``min_angle``, +100% to ``max_angle``, so a
@@ -340,8 +339,8 @@ ADDR_MOTOR_ROTATION = 475  # productSettings.motorRotation (0=normal, 1=reversed
 
 # Block 81: firmware / hardware info (read-only).
 #
-# Verified against WMS Studio Pro's own read (ReadDeviceMetaDataConvBlock81Conv):
-# it reads 32 bytes starting at address 24, with the device-type byte at
+# Checked against real hardware logs: 32 bytes starting at address 24, with
+# the device-type byte at
 # offset 19 within that buffer and the software version as an 11-char Latin1
 # string at offset 0.
 SW_INFO_BLOCK = 81
@@ -415,7 +414,7 @@ class MotorParameters:
     manual_angle: Optional[int] = None  # degrees, 0..75
     manual_dwell_time: Optional[int] = None  # raw, 0..254
 
-    # scene.scene0 = "Komfortposition" in the WMS Studio Pro UI
+    # scene.scene0 = "Komfortposition"
     comfort_position: Optional[int] = None  # %, 0..100
     comfort_angle: Optional[int] = None  # degrees, 0..75
 

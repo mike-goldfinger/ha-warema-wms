@@ -42,7 +42,7 @@ DEVICE_TYPE_STRINGS: dict[str, str] = {
 # Device types that drive a cover (blind / shutter / awning / slat roof).
 # 2A is the motor used by the slat-roof (Lamellendach) products SlatRoofL60,
 # SlatRoofL70 and SlatRoofL70Tilting.
-# 30 is a newer plug receiver generation (WMS Studio still calls it
+# 30 is a newer plug receiver generation (still a
 # "Zwischenstecker"); it answers the scan like a 21 and drives an awning in
 # the field (issue #18). Treated like 21 for cover control.
 COVER_DEVICE_TYPES: set[str] = {"20", "21", "25", "2A", "2D", "2E", "30"}

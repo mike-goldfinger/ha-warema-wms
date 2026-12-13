@@ -1145,8 +1145,8 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
     Two flows are offered from the init menu:
       1. **Rescan** the live network for new blinds (no re-pairing needed)
       2. **Configure firmware parameters** of an existing motor / actuator.
-         These are the persistent on-device settings WMS Studio Pro exposes
-         under "Position bei manueller Bedienung" etc. - they survive power
+         These are the persistent on-device settings ("Position bei
+         manueller Bedienung" etc.) - they survive power
          cycles and apply to handheld remote operation too.
     """
 
