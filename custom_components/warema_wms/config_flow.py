@@ -1745,9 +1745,7 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                     {
                         opt("tilting_time"): num(0, 50.8, step=0.2, unit="s"),
                         opt("min_angle"): num(-127, 127, unit="°"),
-                        opt("max_angle"): num(
-                            -127, 127, unit="°"
-                        ),
+                        opt("max_angle"): num(-127, 127, unit="°"),
                         opt("tilting_steps"): num(0, 254),
                     }
                 ),
