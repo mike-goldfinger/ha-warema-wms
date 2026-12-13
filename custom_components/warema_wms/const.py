@@ -49,11 +49,11 @@ DEFAULT_NEW_NETWORK_CHANNEL = 24
 TOPIC_INIT_COMPLETION = "wms-vb-init-completion"
 TOPIC_BLIND_POSITION_UPDATE = "wms-vb-blind-position-update"
 TOPIC_SCANNED_DEVICES = "wms-vb-scanned-devices"
-TOPIC_WEATHER_BROADCAST = "wms-vb-rcv-weather-broadcast"
+TOPIC_SENSOR_BROADCAST = "wms-vb-rcv-sensor-broadcast"
 
-# Dispatcher signal fired when a previously unseen weather station broadcasts.
+# Dispatcher signal fired when a previously unseen sensor broadcasts.
 # Carries the station's integer SNR; formatted per config entry at use site.
-SIGNAL_NEW_WEATHER_STATION = f"{DOMAIN}_new_weather_station"
+SIGNAL_NEW_SENSOR = f"{DOMAIN}_new_sensor"
 
 # Device type table, platform routing and the tilt fallback set live in
 # pywarema.device_types (single source of truth, importable without HA).
@@ -65,6 +65,9 @@ from .pywarema.device_types import (  # noqa: F401  (re-export)
     LIGHT_DEVICE_TYPES,
     LIGHT_DIMMER_DEVICE_TYPES,
     LIGHT_SWITCH_DEVICE_TYPES,
+    SENSOR_ID_PREFIX,
+    SENSOR_REMOVED_UNIQUE_ID_SUFFIXES,
+    SENSOR_UNIQUE_ID_SUFFIX,
     SUPPORTED_DEVICE_TYPES,
     TILT_DEVICE_TYPES,
     device_type_name,
@@ -74,6 +77,20 @@ from .pywarema.device_types import (  # noqa: F401  (re-export)
     is_switch_light_device,
     platform_for_device_type,
 )
+
+# SENSOR_ID_PREFIX / SENSOR_UNIQUE_ID_SUFFIX / SENSOR_REMOVED_UNIQUE_ID_SUFFIXES
+# live in pywarema.device_types (importable without HA, so tests can pin them).
+
+
+def sensor_unique_id(snr: int, attr: str) -> str:
+    """Unique ID of the entity for field ``attr`` of the sensor ``snr``."""
+    return f"{DOMAIN}_{SENSOR_ID_PREFIX}_{snr}_{SENSOR_UNIQUE_ID_SUFFIX[attr]}"
+
+
+def sensor_device_identifier(snr: int) -> tuple[str, str]:
+    """Device-registry identifier of the sensor ``snr`` (unchanged prefix)."""
+    return (DOMAIN, f"{SENSOR_ID_PREFIX}_{snr}")
+
 
 # Map productType (from motor Block 37 addr 12) to HA CoverDeviceClass strings.
 # Kept as strings here to avoid importing homeassistant from const.py - cover.py

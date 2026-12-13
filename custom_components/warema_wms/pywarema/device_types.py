@@ -120,3 +120,22 @@ def platform_for_device_type(device_type: str | None) -> str | None:
     if is_light_device(device_type):
         return "light"
     return None
+
+
+# Registry IDs of the sensor-broadcast entities. They keep the "weather"
+# prefix and the suffixes used since the first release, so that existing
+# installations keep their entities with history, statistics and automations
+# - whatever the fields are called in the code. Brightness is the exception:
+# it used to be a combined "lux" value under the suffix "lumen" and is now the
+# raw first brightness channel, a different quantity, so it gets a new ID and
+# the old entity is removed (see sensor.py).
+SENSOR_ID_PREFIX = "weather"
+SENSOR_UNIQUE_ID_SUFFIX = {
+    "temp_outdoor": "temp",
+    "wind": "wind",
+    "battery": "battery",
+    "rain": "rain",
+    "photo1": "photo1",
+    "dusk": "dusk",
+}
+SENSOR_REMOVED_UNIQUE_ID_SUFFIXES = ("lumen",)

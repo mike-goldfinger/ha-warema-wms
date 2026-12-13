@@ -18,7 +18,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    LIGHT_LUX,
     PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
@@ -26,6 +25,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -36,8 +36,11 @@ from .const import (
     COVER_DEVICE_TYPES,
     CONF_DEVICES,
     DOMAIN,
-    SIGNAL_NEW_WEATHER_STATION,
+    SENSOR_REMOVED_UNIQUE_ID_SUFFIXES,
+    SIGNAL_NEW_SENSOR,
     SUPPORTED_DEVICE_TYPES,
+    sensor_device_identifier,
+    sensor_unique_id,
 )
 from .coordinator import WaremaCoordinator
 
@@ -66,32 +69,39 @@ _CONNECTION_QUALITY_SENSOR_DEFS = [
     ("rx_rssi", "connection_rx_rssi", "mdi:signal"),
 ]
 
-# (attr, translation_key, unit, device_class, icon) for weather station readings.
+# (attr, translation_key, unit, device_class, icon) for sensor readings.
 _WEATHER_SENSOR_DEFS = [
     (
-        "temp",
-        "weather_temperature",
+        "temp_outdoor",
+        "sensor_temperature",
         UnitOfTemperature.CELSIUS,
         SensorDeviceClass.TEMPERATURE,
         "mdi:thermometer",
     ),
     (
         "wind",
-        "weather_wind_speed",
+        "sensor_wind_speed",
         UnitOfSpeed.METERS_PER_SECOND,
         SensorDeviceClass.WIND_SPEED,
         "mdi:weather-windy",
     ),
     (
-        "lumen",
-        "weather_brightness",
-        LIGHT_LUX,
-        SensorDeviceClass.ILLUMINANCE,
+        "photo1",
+        "sensor_brightness",
+        None,
+        None,
         "mdi:white-balance-sunny",
     ),
     (
+        "dusk",
+        "sensor_dusk",
+        None,
+        None,
+        "mdi:weather-sunset",
+    ),
+    (
         "battery",
-        "weather_battery",
+        "sensor_battery",
         PERCENTAGE,
         SensorDeviceClass.BATTERY,
         None,  # let HA pick the level-dependent battery icon
@@ -207,30 +217,39 @@ async def async_setup_entry(
         async_add_entities(entities)
         _LOGGER.info("Added %d Warema WMS sensor entities", len(entities))
 
-    # Weather stations are not part of CONF_DEVICES: they broadcast
+    # Sensors are not part of CONF_DEVICES: they broadcast
     # unsolicited. Create their sensors dynamically the first time a station is
     # seen, and cover any station that already broadcast before this platform
     # finished setting up.
     added_stations: set[int] = set()
 
     @callback
-    def _add_weather_station(snr: int) -> None:
+    def _add_sensor(snr: int) -> None:
         if snr in added_stations:
             return
         added_stations.add(snr)
+        # The combined "lux" brightness of earlier versions no longer exists;
+        # drop its entity instead of leaving it behind as unavailable.
+        registry = er.async_get(hass)
+        for suffix in SENSOR_REMOVED_UNIQUE_ID_SUFFIXES:
+            stale = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{DOMAIN}_weather_{snr}_{suffix}"
+            )
+            if stale:
+                registry.async_remove(stale)
         async_add_entities(
             WaremaWeatherSensor(coordinator, snr, entry.entry_id, *defn)
             for defn in _WEATHER_SENSOR_DEFS
         )
 
-    for snr in coordinator.weather_data:
-        _add_weather_station(snr)
+    for snr in coordinator.sensor_data:
+        _add_sensor(snr)
 
     entry.async_on_unload(
         async_dispatcher_connect(
             hass,
-            f"{SIGNAL_NEW_WEATHER_STATION}_{entry.entry_id}",
-            _add_weather_station,
+            f"{SIGNAL_NEW_SENSOR}_{entry.entry_id}",
+            _add_sensor,
         )
     )
 
@@ -349,7 +368,7 @@ class WaremaSnrSensor(SensorEntity):
 
 
 class WaremaWeatherSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
-    """A numeric sensor mirroring one field of a WMS weather broadcast."""
+    """A numeric sensor mirroring one field of a WMS sensor broadcast."""
 
     _attr_has_entity_name = True
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -374,19 +393,19 @@ class WaremaWeatherSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_icon = icon
-        self._attr_unique_id = f"{DOMAIN}_weather_{snr}_{attr}"
+        self._attr_unique_id = sensor_unique_id(snr, attr)
         if device_class is SensorDeviceClass.BATTERY:
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def _get_state(self):
-        return self.coordinator.weather_data.get(self._snr)
+        return self.coordinator.sensor_data.get(self._snr)
 
     @property
     def device_info(self) -> DeviceInfo:
         state = self._get_state()
         snr_hex = state.snr_hex if state else ""
         return DeviceInfo(
-            identifiers={(DOMAIN, f"weather_{self._snr}")},
+            identifiers={sensor_device_identifier(self._snr)},
             name=f"Weather station {self._snr}",
             manufacturer="Warema",
             model="Weather station",
