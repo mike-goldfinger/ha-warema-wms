@@ -59,6 +59,12 @@ All notable changes to this project will be documented in this file.
   answering again.
 
 ### Fixed
+- **"Software version" and "Device type" no longer stay empty until the next
+  restart.** The motor parameters and the device info are read once in the
+  background after startup, when the radio is busy; a device that did not
+  answer kept its diagnostic sensors unavailable or unknown until Home
+  Assistant was restarted. Devices that are still missing an answer are now
+  asked again after 30 seconds, 2 minutes and 10 minutes.
 - **The motor-parameter dialog no longer writes fields nobody touched.**
   Parameters the device has not set (raw `0xFF`, e.g. comfort and away
   position on a plug receiver) were filled with fallback values in the form
