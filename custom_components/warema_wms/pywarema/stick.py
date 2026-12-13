@@ -23,6 +23,7 @@ Usage:
 
 import asyncio
 import logging
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -156,6 +157,57 @@ STATE_REPORT_INTERVAL = 60.0
 
 # Size of the persistent motor-parameter block (block 38, addrs 0..495).
 BLOCK_38_SIZE = 496
+
+# Reconnect back-off in seconds; the last value repeats until the port is back.
+RECONNECT_DELAYS = (1, 2, 5, 10, 30, 60)
+# Failed attempts after which the stick status becomes "error" (issue #25).
+RECONNECT_REPORT_AFTER = 5
+
+# TCP keepalive for socket:// ports (issue #25). Without it a gateway that
+# vanishes without closing the connection (power or network loss) is never
+# noticed: the read just times out forever. Idle 20 s, then 4 probes 10 s
+# apart -> a dead peer is detected after about 60 s. TCP_USER_TIMEOUT covers
+# the case where unacknowledged data is pending, where keepalive does not run.
+TCP_KEEPALIVE_IDLE = 20
+TCP_KEEPALIVE_INTERVAL = 10
+TCP_KEEPALIVE_COUNT = 4
+TCP_USER_TIMEOUT_MS = 60_000
+
+
+def _enable_tcp_keepalive(port) -> None:
+    """Turn on TCP keepalive on a pyserial ``socket://`` port.
+
+    pyserial keeps the connection in the private ``_socket`` attribute; if it
+    is missing or an option is not available on this platform, that option is
+    skipped. A dead peer then makes the next read fail, which starts the
+    normal reconnect.
+    """
+    sock = getattr(port, "_socket", None)
+    if sock is None:
+        _LOGGER.debug("WmsStick: no socket on %r, TCP keepalive not set", port)
+        return
+    options = [
+        (socket.SOL_SOCKET, getattr(socket, "SO_KEEPALIVE", None), 1),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE", None), TCP_KEEPALIVE_IDLE),
+        (
+            socket.IPPROTO_TCP,
+            getattr(socket, "TCP_KEEPINTVL", None),
+            TCP_KEEPALIVE_INTERVAL,
+        ),
+        (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPCNT", None), TCP_KEEPALIVE_COUNT),
+        (
+            socket.IPPROTO_TCP,
+            getattr(socket, "TCP_USER_TIMEOUT", None),
+            TCP_USER_TIMEOUT_MS,
+        ),
+    ]
+    for level, option, value in options:
+        if option is None:
+            continue
+        try:
+            sock.setsockopt(level, option, value)
+        except OSError as exc:
+            _LOGGER.debug("WmsStick: setsockopt(%s) failed: %s", option, exc)
 
 
 @dataclass
@@ -2210,8 +2262,12 @@ class WmsStick:
                         return True
         return False
 
-    def _init_wms_network(self) -> None:
-        """Send initialization sequence to the WMS stick."""
+    def _init_wms_network(self, priority: bool = False) -> None:
+        """Send initialization sequence to the WMS stick.
+
+        ``priority`` puts the sequence at the front of the queue (in order),
+        for a reconnect where other commands are already waiting.
+        """
         _LOGGER.info("WmsStick: Initializing WMS network on %s", self.port_path)
 
         def on_init_complete(error, msg_sent, msg_rcv):
@@ -2229,14 +2285,20 @@ class WmsStick:
                 _LOGGER.error("WmsStick: Init failed: %s", error)
                 self.status = "error"
 
-        self._enqueue(WmsMessage("stickGetName", 0, {}))
-        self._enqueue(WmsMessage("stickGetVersion", 0, {}))
-        self._enqueue(WmsMessage("stickSetKey", 0, {"key": self.key}))
-        msg = WmsMessage(
-            "stickSwitchChannel", 0, {"channel": self.channel, "pan_id": self.pan_id}
-        )
-        msg.on_end = on_init_complete
-        self._enqueue(msg)
+        init = [
+            WmsMessage("stickGetName", 0, {}),
+            WmsMessage("stickGetVersion", 0, {}),
+            WmsMessage("stickSetKey", 0, {"key": self.key}),
+            WmsMessage(
+                "stickSwitchChannel",
+                0,
+                {"channel": self.channel, "pan_id": self.pan_id},
+            ),
+        ]
+        init[-1].on_end = on_init_complete
+        # priority inserts at the front, so go backwards to keep the order.
+        for msg in reversed(init) if priority else init:
+            self._enqueue(msg, priority=priority)
 
     def _finish_scanned_devices(self, auto_assign_blinds: bool) -> None:
         """Process scan results and fire callback."""
@@ -2321,7 +2383,7 @@ class WmsStick:
 
         Raises serial.SerialException on failure.
         """
-        return serial.serial_for_url(
+        port = serial.serial_for_url(
             self.port_path,
             baudrate=125000,
             bytesize=serial.EIGHTBITS,
@@ -2330,6 +2392,9 @@ class WmsStick:
             timeout=0.1,
             write_timeout=1.0,
         )
+        if str(self.port_path).startswith("socket://"):
+            _enable_tcp_keepalive(port)
+        return port
 
     def _send_frame(self, frame: str) -> bool:
         """Write a frame string to the serial port.
@@ -2358,31 +2423,37 @@ class WmsStick:
             self._reconnect_event.set()
 
     def _reconnect_serial(self) -> bool:
-        """Attempt to reconnect to the serial port with retries.
+        """Reopen the serial port, retrying until it works or the stick stops.
 
-        Closes and reopens the serial port up to 5 times with 1 second delay
-        between retries. Logs clearly when reconnecting and if all retries fail.
-        Runs on the reader thread only.  Returns True on success; on failure
-        the stick status is set to "error".
+        Runs on the reader thread only. The delay between attempts grows from
+        1 s to RECONNECT_DELAYS[-1] and stays there: a ser2net gateway that is
+        restarted, or a stick that is re-plugged, can be gone for minutes, and
+        giving up after a few seconds left the integration dead until it was
+        reloaded (issue #25). After RECONNECT_REPORT_AFTER failed attempts the
+        status becomes "error" and further failures are logged at debug level
+        only.
+
+        A re-plugged stick (or one behind a restarted gateway) has lost its
+        network setup, so the init sequence is queued again, ahead of
+        everything else, before the held-back commands resume.
+
+        Returns True once reconnected, False only when the stick is stopped.
         """
-        max_retries = 5
-        retry_delay = 1.0
         self._reconnecting = True
         self._reconnect_event.clear()
+        attempt = 0
+        try:
+            while not self._stop_event.is_set():
+                attempt += 1
+                delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS)) - 1]
+                if attempt <= RECONNECT_REPORT_AFTER:
+                    _LOGGER.info(
+                        "WmsStick: Reconnection attempt %d for %s in %d s",
+                        attempt,
+                        self.port_path,
+                        delay,
+                    )
 
-        for attempt in range(1, max_retries + 1):
-            if self._stop_event.is_set():
-                self._reconnecting = False
-                return False
-            try:
-                _LOGGER.info(
-                    "WmsStick: Reconnection attempt %d/%d for %s",
-                    attempt,
-                    max_retries,
-                    self.port_path,
-                )
-
-                # Close the port if it's open
                 if self._serial and self._serial.is_open:
                     try:
                         self._serial.close()
@@ -2391,59 +2462,61 @@ class WmsStick:
                             "WmsStick: Error closing port during reconnect: %s", exc
                         )
 
-                # Give the device / ser2net a moment before reopening
-                time.sleep(retry_delay)
+                # Give the device / ser2net a moment; returns early on stop.
+                if self._stop_event.wait(delay):
+                    return False
 
-                # Reopen the port
-                self._serial = self._open_serial()
+                try:
+                    self._serial = self._open_serial()
+                except (serial.SerialException, OSError) as exc:
+                    if attempt < RECONNECT_REPORT_AFTER:
+                        _LOGGER.warning(
+                            "WmsStick: Reconnection attempt %d failed: %s",
+                            attempt,
+                            exc,
+                        )
+                    elif attempt == RECONNECT_REPORT_AFTER:
+                        _LOGGER.error(
+                            "WmsStick: %s still unreachable after %d attempts "
+                            "(%s); retrying every %d s",
+                            self.port_path,
+                            attempt,
+                            exc,
+                            RECONNECT_DELAYS[-1],
+                        )
+                        self.status = "error"
+                    else:
+                        _LOGGER.debug(
+                            "WmsStick: Reconnection attempt %d failed: %s",
+                            attempt,
+                            exc,
+                        )
+                    continue
+                except Exception:  # pylint: disable=broad-except
+                    # Not a link problem but a bug: always log it in full,
+                    # then keep trying like for any other failure.
+                    _LOGGER.exception(
+                        "WmsStick: Unexpected error on reconnection attempt %d",
+                        attempt,
+                    )
+                    continue
+
                 self._recv_buffer = ""
-
-                _LOGGER.info(
-                    "WmsStick: Successfully reconnected to %s on attempt %d",
+                # WARNING like the read error that started the reconnect, so
+                # both ends of an outage show up at Home Assistant's default
+                # log level.
+                _LOGGER.warning(
+                    "WmsStick: Reconnected to %s on attempt %d",
                     self.port_path,
                     attempt,
                 )
-                self._reconnecting = False
+                self._init_wms_network(priority=True)
                 # Resume commands that were held back while the link was down
                 threading.Timer(DELAY_MSG_PROC, self._process_queue).start()
                 return True
-
-            except serial.SerialException as exc:
-                _LOGGER.warning(
-                    "WmsStick: Reconnection attempt %d/%d failed: %s",
-                    attempt,
-                    max_retries,
-                    exc,
-                )
-                if attempt < max_retries:
-                    # Continue to next retry
-                    continue
-                else:
-                    # All retries exhausted
-                    _LOGGER.error(
-                        "WmsStick: Failed to reconnect to %s after %d attempts. Stopping reader thread.",
-                        self.port_path,
-                        max_retries,
-                    )
-                    self.status = "error"
-                    break
-            except Exception as exc:  # pylint: disable=broad-except
-                _LOGGER.exception(
-                    "WmsStick: Unexpected error during reconnection attempt %d: %s",
-                    attempt,
-                    exc,
-                )
-                if attempt >= max_retries:
-                    _LOGGER.error(
-                        "WmsStick: Failed to reconnect to %s after %d attempts. Stopping reader thread.",
-                        self.port_path,
-                        max_retries,
-                    )
-                    self.status = "error"
-                    break
-
-        self._reconnecting = False
-        return False
+            return False
+        finally:
+            self._reconnecting = False
 
     def _reader_loop(self) -> None:
         """Background thread: read from serial port and dispatch frames."""
