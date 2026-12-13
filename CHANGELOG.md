@@ -67,6 +67,17 @@ All notable changes to this project will be documented in this file.
   under "Reset to not set", which also repairs devices where earlier versions
   wrote those values. When copying from a device that has them unset, they
   are ticked in advance and can be unticked. (issue #35)
+- **Changed motor parameters should now take effect without a power cycle.**
+  New run times were written and read back fine, while the receiver kept
+  positioning with the old ones. The new parameter block is now handed to the
+  device through its transfer block, read back before it is committed, and the
+  device is asked to take over the changed range. Afterwards the whole block
+  is compared: any byte that changed without being part of the write is logged
+  with its old and new value and the dialog reports it. If the device does not
+  confirm the take-over, the values are written directly as before and the
+  dialog says that they may only take effect after the device has been without
+  power.
+  (issue #34)
 - **A blind could stay "moving" for hours, and positions jumped back during
   travel.** When two devices reported a new state at almost the same moment,
   the second report overwrote the first one with that device's previous

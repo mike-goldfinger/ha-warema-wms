@@ -1627,13 +1627,33 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                 title="", data=dict(self.config_entry.options)
             )
 
-        ok = await self.hass.async_add_executor_job(
+        from .pywarema.stick import MotorWriteResult
+
+        result = await self.hass.async_add_executor_job(
             coordinator.stick.write_motor_parameters, self._fw_selected_snr, new
         )
-        if not ok:
+        if result is MotorWriteResult.SIDE_EFFECTS:
+            return self._show_firmware_form(
+                cur, errors={"base": "write_side_effects"}
+            )
+        if not result:
             return self._show_firmware_form(cur, errors={"base": "write_failed"})
+        if result is MotorWriteResult.STORED_ONLY:
+            # Stored, but the device did not confirm it applies the values
+            # now (issue #34): say so instead of closing as if all was well.
+            return await self.async_step_firmware_stored()
 
         return self.async_create_entry(title="", data=dict(self.config_entry.options))
+
+    async def async_step_firmware_stored(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Tell the user the values were stored but maybe not applied yet."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title="", data=dict(self.config_entry.options)
+            )
+        return self.async_show_form(step_id="firmware_stored", data_schema=vol.Schema({}))
 
     @staticmethod
     def _build_firmware_schema(cur, reset: list[str] | None = None) -> vol.Schema:
