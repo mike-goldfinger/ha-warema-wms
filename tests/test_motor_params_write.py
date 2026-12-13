@@ -1,6 +1,12 @@
-"""Tests for the motor-parameter dialog and the reset write path (issue #35).
+"""Tests for writing motor parameters (issues #35 and #34).
 
-The form used to fill parameters the device has not set (0xFF) with
+#34: a direct write to block 38 is stored but, as far as the report goes,
+not applied. The new block is staged in the transfer block (block 8,
+shifted by 7), read back, and the changed range is taken over; the whole
+block is then compared, so a change to any other byte is caught.
+
+#35:
+the form used to fill parameters the device has not set (0xFF) with
 fallback values, so saving the dialog wrote them although the user never
 touched them. ``diff_motor_parameters`` must leave empty fields alone in
 every case, and reset a comfort/away field to "not set" only when it is
@@ -36,7 +42,15 @@ from pywarema.protocol import (  # noqa: E402
     diff_motor_parameters,
     suggested_motor_param_reset,
 )
-from pywarema.stick import BLOCK_38_SIZE, WmsStick  # noqa: E402
+from pywarema.stick import (  # noqa: E402
+    BLOCK_38_SIZE,
+    TRANSFER_BLOCK,
+    TRANSFER_BLOCK_OFFSET,
+    MotorWriteResult,
+    WmsStick,
+)
+
+ADDR_MOTOR_ROTATION = 475
 
 SCENES = frozenset(
     {"comfort_position", "comfort_angle", "absent_position", "absent_angle"}
@@ -177,10 +191,27 @@ class TestSuggestedReset(unittest.TestCase):
 
 
 class _FakeDevice:
-    """Block 38 of one device, behind the MB8 helpers."""
+    """Block 38 and the transfer block of one device, behind the MB8 helpers.
 
-    def __init__(self, block38: bytes):
+    ``take_over``: "range" copies the requested range, "all" copies the whole
+    staged block (a firmware that ignores the range), None never confirms.
+    ``corrupt_staging``: addr in block 8 that does not keep what is written.
+    ``flip_on_take_over``: block-38 addr that the device changes on its own.
+    """
+
+    def __init__(
+        self,
+        block38: bytes,
+        take_over="range",
+        corrupt_staging=None,
+        flip_on_take_over=None,
+    ):
         self.block38 = bytearray(block38)
+        self.block8 = bytearray(b"\x00" * (BLOCK_38_SIZE + TRANSFER_BLOCK_OFFSET))
+        self.block8[0] = 0x01
+        self.take_over = take_over
+        self.corrupt_staging = corrupt_staging
+        self.flip_on_take_over = flip_on_take_over
         self.writes: list[tuple[int, int, bytes]] = []
 
     def read_full_block_38(self, _snr_hex, timeout=5.0):
@@ -191,13 +222,47 @@ class _FakeDevice:
         self.writes.append((block, addr, data))
         size, payload = data[0], data[1:]
         assert size == len(payload), "MB8 write must be length-prefixed"
-        assert block == 38
-        self.block38[addr : addr + size] = payload
+        if block == 38:
+            self.block38[addr : addr + size] = payload
+            return True
+        assert block == TRANSFER_BLOCK
+        if addr == 0:
+            self._command(payload)
+            return True
+        self.block8[addr : addr + size] = payload
+        if self.corrupt_staging is not None and addr <= self.corrupt_staging < addr + size:
+            self.block8[self.corrupt_staging] ^= 0x01
         return True
+
+    def _command(self, payload):
+        assert payload[:3] == b"\x01\x01\x04"
+        if self.take_over is None:
+            return
+        off = TRANSFER_BLOCK_OFFSET
+        if self.take_over == "all":
+            start, end = 0, BLOCK_38_SIZE - 1
+        else:
+            start = int.from_bytes(payload[3:5], "little")
+            end = int.from_bytes(payload[5:7], "little")
+        self.block38[start : end + 1] = self.block8[start + off : end + off + 1]
+        if self.flip_on_take_over is not None:
+            self.block38[self.flip_on_take_over] ^= 0x01
+        self.block8[0] = 0
+
+    def mb8_read_sync(self, _snr_hex, block, addr, size, timeout=3.0, **_kw):
+        if block == TRANSFER_BLOCK:
+            return bytes(self.block8[addr : addr + size])
+        return bytes(self.block38[addr : addr + size])
+
+    def commands(self):
+        return [w for w in self.writes if w[0] == TRANSFER_BLOCK and w[1] == 0]
+
+    def direct(self):
+        return [w for w in self.writes if w[0] == 38]
 
 
 class TestWriteMotorParameters(unittest.TestCase):
-    """write_motor_parameters writes the ``clear`` fields as 0xFF (#35)."""
+    """write_motor_parameters: transfer block (#34), clear fields (#35)."""
 
     def setUp(self):
         self.stick = WmsStick(
@@ -212,6 +277,7 @@ class TestWriteMotorParameters(unittest.TestCase):
         block38 = bytearray(b"\xff" * BLOCK_38_SIZE)
         block38[ADDR_RUN_TIME_UP] = 0x3C
         block38[ADDR_RUN_TIME_DOWN] = 0x3C
+        block38[ADDR_MOTOR_ROTATION] = 0x00
         self.initial = bytes(block38)
 
     def run_write(self, device: _FakeDevice, params: MotorParameters) -> bool:
@@ -219,8 +285,111 @@ class TestWriteMotorParameters(unittest.TestCase):
             self.stick, "_read_full_block_38", side_effect=device.read_full_block_38
         ), patch.object(
             self.stick, "_mb8_write_sync", side_effect=device.mb8_write_sync
+        ), patch.object(
+            self.stick, "_mb8_read_sync", side_effect=device.mb8_read_sync
         ), patch("pywarema.stick.time.sleep"):
             return self.stick.write_motor_parameters(SNR, params)
+
+    def changed_bytes(self, device):
+        return [i for i in range(BLOCK_38_SIZE) if device.block38[i] != self.initial[i]]
+
+    RUN_TIMES = MotorParameters(run_time_up=43, run_time_down=38)
+
+    def test_run_times_go_through_the_transfer_block(self):
+        device = _FakeDevice(self.initial)
+        result = self.run_write(device, self.RUN_TIMES)
+
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        # Take over exactly 463..464: 01 01 04 <CF 01> <D0 01>.
+        self.assertEqual(
+            device.commands(), [(TRANSFER_BLOCK, 0, bytes.fromhex("07010104cf01d001"))]
+        )
+        self.assertEqual(device.direct(), [])
+        self.assertEqual(self.changed_bytes(device), [ADDR_RUN_TIME_UP, ADDR_RUN_TIME_DOWN])
+        self.assertEqual(device.block38[ADDR_RUN_TIME_UP], 0x2B)
+        self.assertEqual(device.block38[ADDR_RUN_TIME_DOWN], 0x26)
+
+    def test_whole_block_is_staged(self):
+        device = _FakeDevice(self.initial)
+        self.run_write(device, self.RUN_TIMES)
+        staged = device.block8[TRANSFER_BLOCK_OFFSET:]
+        expected = bytearray(self.initial)
+        expected[ADDR_RUN_TIME_UP] = 0x2B
+        expected[ADDR_RUN_TIME_DOWN] = 0x26
+        self.assertEqual(bytes(staged), bytes(expected))
+
+    def test_firmware_taking_over_everything_is_harmless(self):
+        device = _FakeDevice(self.initial, take_over="all")
+        result = self.run_write(device, self.RUN_TIMES)
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        self.assertEqual(self.changed_bytes(device), [ADDR_RUN_TIME_UP, ADDR_RUN_TIME_DOWN])
+
+    def test_one_take_over_spans_separate_changes(self):
+        device = _FakeDevice(self.initial)
+        result = self.run_write(
+            device, MotorParameters(run_time_up=43, comfort_position=50)
+        )
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        lo, hi = sorted((ADDR_RUN_TIME_UP, ADDR_COMFORT_POSITION))
+        self.assertEqual(
+            device.commands(),
+            [
+                (
+                    TRANSFER_BLOCK,
+                    0,
+                    b"\x07\x01\x01\x04" + lo.to_bytes(2, "little") + hi.to_bytes(2, "little"),
+                )
+            ],
+        )
+        self.assertEqual(
+            self.changed_bytes(device), sorted([ADDR_RUN_TIME_UP, ADDR_COMFORT_POSITION])
+        )
+
+    def test_no_take_over_when_staging_does_not_read_back(self):
+        device = _FakeDevice(
+            self.initial, corrupt_staging=ADDR_MOTOR_ROTATION + TRANSFER_BLOCK_OFFSET
+        )
+        result = self.run_write(device, self.RUN_TIMES)
+
+        self.assertIs(result, MotorWriteResult.STORED_ONLY)
+        self.assertEqual(device.commands(), [])
+        self.assertEqual(
+            device.direct(),
+            [(38, ADDR_RUN_TIME_UP, b"\x01\x2b"), (38, ADDR_RUN_TIME_DOWN, b"\x01\x26")],
+        )
+        self.assertEqual(device.block38[ADDR_MOTOR_ROTATION], 0x00)
+
+    def test_unconfirmed_take_over_is_reported_as_stored_only(self):
+        device = _FakeDevice(self.initial, take_over=None)
+        result = self.run_write(device, self.RUN_TIMES)
+
+        self.assertIs(result, MotorWriteResult.STORED_ONLY)
+        self.assertTrue(result)  # still a successful write
+        self.assertEqual(
+            device.direct(),
+            [(38, ADDR_RUN_TIME_UP, b"\x01\x2b"), (38, ADDR_RUN_TIME_DOWN, b"\x01\x26")],
+        )
+
+    def test_change_outside_the_request_is_reported_not_written_back(self):
+        device = _FakeDevice(self.initial, flip_on_take_over=ADDR_MOTOR_ROTATION)
+        with self.assertLogs("pywarema.stick", level="ERROR") as logs:
+            result = self.run_write(device, self.RUN_TIMES)
+
+        self.assertIs(result, MotorWriteResult.SIDE_EFFECTS)
+        self.assertFalse(result)
+        self.assertIn("@475: 0x00 -> 0x01", logs.output[0])
+        # Reported only: a direct write-back would be stored without being
+        # applied and make the next read look clean.
+        self.assertEqual(device.direct(), [])
+        self.assertEqual(device.block38[ADDR_MOTOR_ROTATION], 0x01)
+        # The requested change itself went through.
+        self.assertEqual(device.block38[ADDR_RUN_TIME_UP], 0x2B)
+
+    def test_nothing_to_write_sends_nothing(self):
+        device = _FakeDevice(self.initial)
+        result = self.run_write(device, MotorParameters(run_time_up=60))
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        self.assertEqual(device.writes, [])
 
     def test_clear_resets_scene_fields_to_ff(self):
         block38 = bytearray(self.initial)

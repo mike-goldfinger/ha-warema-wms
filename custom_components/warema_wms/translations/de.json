@@ -47,6 +47,10 @@
           "copy_from": "Optional die aktuellen Parameter einer anderen Store laden; Standard sind die Werte des gewählten Geräts."
         }
       },
+      "firmware_stored": {
+        "title": "Motorparameter gespeichert",
+        "description": "Der Motor hat die neuen Werte gespeichert, aber nicht bestätigt, dass er sie sofort verwendet. Möglicherweise wirken sie erst, nachdem der Motor kurz stromlos war. Einzelheiten stehen im Home-Assistant-Log."
+      },
       "firmware_params": {
         "title": "Motorparameter\n{device_name}",
         "description": "Nur geänderte Felder werden an den Motor übertragen. Ein leeres Feld bleibt, wie es ist. Um einen Komfort- oder Abwesend-Wert auf „nicht gesetzt“ zurückzusetzen, ihn unter „Auf nicht gesetzt zurücksetzen“ ankreuzen.",
@@ -141,6 +145,7 @@
     },
     "error": {
       "write_failed": "Schreiben der Parameter auf den Motor fehlgeschlagen. Der Motor ist möglicherweise nicht erreichbar oder wird gerade verwendet. Motor über den Handsender aufwecken und erneut versuchen.",
+      "write_side_effects": "Die gewünschten Werte wurden geschrieben, der Motor hat aber auch andere Parameter verändert. Es wurde nichts zurückgeschrieben: Die Adressen mit altem und neuem Wert stehen im Home-Assistant-Log. Diesen Dialog erneut öffnen, die Werte prüfen (vor allem die Drehrichtung) und hier korrigieren.",
       "ref_unreachable": "Die Werte der Quell-Store konnten nicht gelesen werden; es wurden stattdessen die aktuellen Werte dieses Geräts geladen. Der Motor ist möglicherweise nicht erreichbar oder schläft."
     },
     "abort": {

@@ -133,6 +133,10 @@
           "copy_from": "Optionally load the current parameters of another blind; defaults to the selected device's own values."
         }
       },
+      "firmware_stored": {
+        "title": "Motor parameters stored",
+        "description": "The motor stored the new values but did not confirm that it uses them right away. They may only take effect after the motor has been without power for a moment. Details are in the Home Assistant log."
+      },
       "firmware_params": {
         "title": "Motor parameters\n{device_name}",
         "description": "Only changed fields are written to the motor. An empty field is left as it is. To return a comfort or away value to \"not set\", tick it under \"Reset to not set\".",
@@ -227,6 +231,7 @@
     },
     "error": {
       "write_failed": "Writing parameters to the motor failed. The motor may be unreachable, asleep, or in use. Wake it via the handheld remote and try again. Check the Home Assistant log for per-step details.",
+      "write_side_effects": "The requested values were written, but the motor changed other parameters as well. Nothing was changed back: the addresses with old and new value are in the Home Assistant log. Re-open this dialog, check the values (in particular the direction of rotation) and correct them here.",
       "ref_unreachable": "Could not read the values from the source blind; the selected device's own current values were loaded instead. The motor may be unreachable or asleep.",
       "device_already_added": "This device is already configured in Home Assistant.",
       "device_not_responding": "The device did not respond. Make sure it is powered and within radio range, and that the serial number is correct.",

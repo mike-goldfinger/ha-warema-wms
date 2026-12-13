@@ -26,6 +26,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Callable, Dict, List, Optional
 
 import serial
@@ -154,6 +155,38 @@ POLL_FAILURES_NOT_RESPONDING = 12
 # that it is repeated at this interval even when nothing changed, so that a
 # consumer that lost or misapplied one report converges again by itself.
 STATE_REPORT_INTERVAL = 60.0
+
+# Transfer block (issue #34): block 8 holds a staging copy of block 38,
+# shifted by 7 bytes; its byte 0 is the take-over command/status.
+TRANSFER_BLOCK = 8
+TRANSFER_BLOCK_OFFSET = 7
+TRANSFER_CHUNK_SIZE = 32
+TRANSFER_TAKE_OVER_WAIT = 0.1  # s before the first status read
+TRANSFER_VERIFY_TRIES = 6
+TRANSFER_VERIFY_INTERVAL = 0.2  # s between status reads
+
+
+class MotorWriteResult(str, Enum):
+    """Outcome of ``WmsStick.write_motor_parameters``."""
+
+    # Written, verified, and the device confirmed the take-over (or there
+    # was nothing to write).
+    APPLIED = "applied"
+    # Written and verified, but the device did not confirm the take-over;
+    # the values were stored directly and may only take effect after the
+    # device has been without power.
+    STORED_ONLY = "stored_only"
+    # The requested bytes were written, but bytes outside the request changed
+    # as well. They are logged with address, old and new value and left as
+    # they are: a direct write-back would only be stored, so the read-back
+    # would look clean while the device kept running on the changed values.
+    SIDE_EFFECTS = "side_effects"
+    # Not written, or the requested bytes did not verify.
+    FAILED = "failed"
+
+    def __bool__(self) -> bool:
+        return self in (MotorWriteResult.APPLIED, MotorWriteResult.STORED_ONLY)
+
 
 # Size of the persistent motor-parameter block (block 38, addrs 0..495).
 BLOCK_38_SIZE = 496
@@ -1448,38 +1481,11 @@ class WmsStick:
 
         Returns the concatenated buffer or None if any read failed permanently.
         """
-        chunk_size = 32
-        max_retries_per_chunk = 3
-        parts: list[bytes] = []
-        for offset in range(0, BLOCK_38_SIZE, chunk_size):
-            n = min(chunk_size, BLOCK_38_SIZE - offset)
-            data = None
-            for attempt in range(max_retries_per_chunk):
-                data = self._mb8_read_sync(
-                    snr_hex,
-                    block=MOTOR_PARAM_BLOCK,
-                    addr=offset,
-                    size=n,
-                    timeout=timeout,
-                )
-                if data is not None and len(data) >= n:
-                    break
-                _LOGGER.info(
-                    "_read_full_block_38: retry %d/%d at offset %d (got %s bytes)",
-                    attempt + 1,
-                    max_retries_per_chunk,
-                    offset,
-                    None if data is None else len(data),
-                )
-            if data is None or len(data) < n:
-                _LOGGER.warning(
-                    "_read_full_block_38: GIVING UP at offset %d after %d attempts",
-                    offset,
-                    max_retries_per_chunk,
-                )
-                return None
-            parts.append(data[:n])
-        full = b"".join(parts)
+        full = self._read_block(
+            snr_hex, MOTOR_PARAM_BLOCK, 0, BLOCK_38_SIZE, timeout=timeout
+        )
+        if full is None:
+            return None
         _LOGGER.info(
             "_read_full_block_38: read %d bytes from %s (first 16: %s)",
             len(full),
@@ -1488,13 +1494,55 @@ class WmsStick:
         )
         return full
 
+    def _read_block(
+        self, snr_hex, block: int, start: int, size: int, timeout: float = 5.0
+    ) -> Optional[bytes]:
+        """Read ``size`` bytes of ``block`` from ``start`` in 32-byte chunks.
+
+        Each chunk is tried up to 3 times. Returns None if any chunk fails.
+        """
+        chunk_size = 32
+        max_retries_per_chunk = 3
+        parts: list[bytes] = []
+        for offset in range(0, size, chunk_size):
+            n = min(chunk_size, size - offset)
+            data = None
+            for attempt in range(max_retries_per_chunk):
+                data = self._mb8_read_sync(
+                    snr_hex,
+                    block=block,
+                    addr=start + offset,
+                    size=n,
+                    timeout=timeout,
+                )
+                if data is not None and len(data) >= n:
+                    break
+                _LOGGER.info(
+                    "_read_block: block %d retry %d/%d at addr %d (got %s bytes)",
+                    block,
+                    attempt + 1,
+                    max_retries_per_chunk,
+                    start + offset,
+                    None if data is None else len(data),
+                )
+            if data is None or len(data) < n:
+                _LOGGER.warning(
+                    "_read_block: GIVING UP on block %d at addr %d after %d attempts",
+                    block,
+                    start + offset,
+                    max_retries_per_chunk,
+                )
+                return None
+            parts.append(data[:n])
+        return b"".join(parts)
+
     def write_motor_parameters(
         self,
         blind_id,
         params: MotorParameters,
         timeout: float = 30.0,
-    ) -> bool:
-        """Write changed firmware parameters via targeted single-byte writes.
+    ) -> MotorWriteResult:
+        """Write changed firmware parameters and ask the device to apply them.
 
         The flow is:
 
@@ -1503,30 +1551,46 @@ class WmsStick:
              is reachable. The snapshot is NOT written back.
           2. Build the list of (addr, byte) changes for the user-requested fields
              (plus 0xFF for the fields in ``params.clear``).
-          3. For each byte that actually differs, issue a direct MB8 write to
-             block 38 at that exact address (length-prefixed single byte).
-          4. Read back block 38 and verify each written byte.
+          3. Stage the complete new block 38 (the snapshot with the changes
+             applied) in the transfer block (block 8, shifted by 7), read the
+             staged copy back and compare it, then ask the device to take
+             over the range from the first to the last changed byte (see
+             ``_take_over_via_transfer``). Because the whole block is staged,
+             even a firmware that took the command as "take over everything"
+             would only copy the current values plus the changes. If staging
+             or take-over is not confirmed, each changed byte is written
+             directly to block 38 instead: stored, but possibly only applied
+             after the device has been without power (``STORED_ONLY``).
+          4. Read back block 38 and compare ALL 496 bytes with the expected
+             image. A requested byte that did not stick is a failure; any
+             other byte that changed is logged with address and old/new value
+             and reported (``SIDE_EFFECTS``). It is not written back: a direct
+             write is only stored, so it would hide a change the device may
+             still be running on - and the byte may have changed legitimately
+             (e.g. the away status, set from a handheld in the meantime).
 
         Only fields where the corresponding attribute is not ``None`` (or that
-        are listed in ``clear``) are written - every other byte on the device is
-        left completely untouched.
+        are listed in ``clear``) are changed.
 
-        Earlier versions staged a full 496-byte snapshot into block 8 and
-        committed it atomically ("transfer block"). That path proved unreliable
-        on the user's firmware: a partial commit silently corrupted unrelated
-        bytes - notably ``motorRotation`` (addr 475) - which inverted a blind's
-        direction. Because the verify step only checked the requested addresses,
-        the corruption went undetected. Targeted writes touch only the intended
-        addresses, so a failure can never scramble unrelated parameters.
+        History: in May a version that staged a full snapshot and committed it
+        corrupted unrelated bytes on a user's device - notably
+        ``motorRotation`` (addr 475), which inverted a blind's direction - and
+        it went unnoticed because the verify step only checked the requested
+        addresses. The cause was never pinned down; most likely the commit
+        ran on an incompletely staged block. Hence the staging read-back and
+        the full-block comparison here. Until the take-over is confirmed on
+        real hardware, treat it as expected rather than proven to apply the
+        values without a power cycle.
 
-        Returns True on a verified successful write, False otherwise.
+        Returns a ``MotorWriteResult``; it is truthy for APPLIED and
+        STORED_ONLY.
         """
         blind = self._get_blind(blind_id)
         if not blind:
             _LOGGER.warning(
                 "WmsStick: write_motor_parameters: Cannot find blind '%s'", blind_id
             )
-            return False
+            return MotorWriteResult.FAILED
 
         if not has_standard_param_layout(blind.product_type):
             # Refuse rather than write: on these products the addresses below
@@ -1538,7 +1602,7 @@ class WmsStick:
                 blind.snr_hex,
                 blind.product_type,
             )
-            return False
+            return MotorWriteResult.FAILED
 
         # 1. Read current block-38 snapshot.
         _LOGGER.info(
@@ -1550,7 +1614,7 @@ class WmsStick:
                 "write_motor_parameters: could not read block 38 from %s (motor asleep?)",
                 blind.snr_hex,
             )
-            return False
+            return MotorWriteResult.FAILED
 
         # 2. Build the list of requested changes.
         patches: list[tuple[str, int, int]] = []
@@ -1698,13 +1762,11 @@ class WmsStick:
             _LOGGER.info(
                 "write_motor_parameters: nothing requested for %s", blind.snr_hex
             )
-            return True
+            return MotorWriteResult.APPLIED
 
-        # 3. Write each changed byte directly to block 38 at its own address.
-        #    A direct MB8 write to block 38 is length-prefixed: the data payload
-        #    is [0x01, value] (1 byte of data). Only bytes that actually differ
-        #    from the current value are written; identical bytes are skipped.
-        max_retries_per_write = 3
+        # 3. Expected image of block 38 after the write.
+        changed: dict[int, str] = {}
+        expected = bytearray(current)
         for label, addr, new_byte in patches:
             old_byte = current[addr]
             if old_byte == new_byte:
@@ -1719,62 +1781,188 @@ class WmsStick:
                 old_byte,
                 new_byte,
             )
-            wrote = False
-            for attempt in range(max_retries_per_write):
-                if self._mb8_write_sync(
-                    blind.snr_hex,
-                    block=MOTOR_PARAM_BLOCK,
-                    addr=addr,
-                    data=bytes([0x01, new_byte]),
-                    timeout=3.0,
-                ):
-                    wrote = True
-                    break
-                _LOGGER.info(
-                    "  write %s @addr=%d: retry %d/%d",
-                    label,
-                    addr,
-                    attempt + 1,
-                    max_retries_per_write,
-                )
-            if not wrote:
-                _LOGGER.warning(
-                    "write_motor_parameters: write of %s @addr=%d failed for %s",
-                    label,
-                    addr,
-                    blind.snr_hex,
-                )
-                return False
+            expected[addr] = new_byte
+            changed[addr] = label
+        if not changed:
+            _LOGGER.info(
+                "write_motor_parameters: %s already has all requested values",
+                blind.snr_hex,
+            )
+            return MotorWriteResult.APPLIED
+        expected = bytes(expected)
 
-        # 4. Verify by re-reading block 38 and checking every requested byte.
+        result = MotorWriteResult.APPLIED
+        if not self._take_over_via_transfer(
+            blind.snr_hex, expected, min(changed), max(changed)
+        ):
+            result = MotorWriteResult.STORED_ONLY
+            _LOGGER.warning(
+                "write_motor_parameters: %s did not take over block 38 [%d..%d] "
+                "from the transfer block; writing the changed bytes directly "
+                "instead (they may only take effect after the device has been "
+                "without power)",
+                blind.snr_hex,
+                min(changed),
+                max(changed),
+            )
+            for addr, label in sorted(changed.items()):
+                if not self._write_block38_direct(blind.snr_hex, addr, expected[addr]):
+                    _LOGGER.warning(
+                        "write_motor_parameters: write of %s @addr=%d failed for %s",
+                        label,
+                        addr,
+                        blind.snr_hex,
+                    )
+                    return MotorWriteResult.FAILED
+
+        # 4. Verify: compare the whole block, not just the requested bytes.
         verify = self._read_full_block_38(blind.snr_hex, timeout=timeout)
         if verify is None:
             _LOGGER.warning(
                 "write_motor_parameters: post-write read-back failed - cannot verify"
             )
-            return False
-        mismatches = []
-        for label, addr, expected in patches:
-            got = verify[addr]
-            if got != expected:
-                mismatches.append((label, addr, expected, got))
-        if mismatches:
+            return MotorWriteResult.FAILED
+        missing = [a for a in sorted(changed) if verify[a] != expected[a]]
+        foreign = [
+            a
+            for a in range(BLOCK_38_SIZE)
+            if a not in changed and verify[a] != current[a]
+        ]
+        if foreign:
+            _LOGGER.error(
+                "write_motor_parameters: %d byte(s) of block 38 on %s changed "
+                "that were not part of the write (address: old -> new): %s. "
+                "Nothing was written back; check the motor parameters (e.g. "
+                "direction of rotation) and correct them in the dialog.",
+                len(foreign),
+                blind.snr_hex,
+                ", ".join(
+                    f"@{a}: 0x{current[a]:02X} -> 0x{verify[a]:02X}" for a in foreign
+                ),
+            )
+        if missing:
             _LOGGER.warning(
                 "write_motor_parameters: verify FAILED for %s: %s",
                 blind.snr_hex,
                 ", ".join(
-                    f"{lbl}@{a}: expected 0x{e:02X} got 0x{g:02X}"
-                    for lbl, a, e, g in mismatches
+                    f"{changed[a]}@{a}: expected 0x{expected[a]:02X} got 0x{verify[a]:02X}"
+                    for a in missing
                 ),
+            )
+            return MotorWriteResult.FAILED
+        if foreign:
+            return MotorWriteResult.SIDE_EFFECTS
+
+        _LOGGER.info(
+            "write_motor_parameters: verified OK for %s (%d byte(s), %s)",
+            blind.snr_hex,
+            len(changed),
+            "taken over" if result is MotorWriteResult.APPLIED else "stored only",
+        )
+        return result
+
+    def _write_block38_direct(self, snr_hex, addr: int, value: int) -> bool:
+        """Write one byte straight into block 38 (stored, maybe not applied)."""
+        for attempt in range(3):
+            if self._mb8_write_sync(
+                snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=addr,
+                data=bytes([0x01, value]),
+                timeout=3.0,
+            ):
+                return True
+            _LOGGER.info("  direct write @addr=%d: retry %d/3", addr, attempt + 1)
+        return False
+
+    def _take_over_via_transfer(
+        self, snr_hex, image: bytes, start: int, end: int
+    ) -> bool:
+        """Stage ``image`` (all of block 38) in block 8, then take over [start..end].
+
+        Block 8 mirrors block 38 shifted by TRANSFER_BLOCK_OFFSET; its address
+        0 is the take-over command/status byte. The staged copy is read back
+        and compared before anything is committed; on any difference no
+        take-over is sent. Writing ``01 01 04 <start LE16> <end LE16>`` to
+        address 0 asks the device to copy that block-38 range over; the
+        status byte reads 0 once it has. Returns True only when staging
+        verified and the take-over was confirmed.
+        """
+        for offset in range(0, len(image), TRANSFER_CHUNK_SIZE):
+            chunk = image[offset : offset + TRANSFER_CHUNK_SIZE]
+            if not self._mb8_write_retry(
+                snr_hex,
+                TRANSFER_BLOCK,
+                offset + TRANSFER_BLOCK_OFFSET,
+                bytes([len(chunk)]) + chunk,
+            ):
+                _LOGGER.info(
+                    "  transfer: staging block 8 @%d failed",
+                    offset + TRANSFER_BLOCK_OFFSET,
+                )
+                return False
+
+        staged = self._read_block(
+            snr_hex, TRANSFER_BLOCK, TRANSFER_BLOCK_OFFSET, len(image)
+        )
+        if staged != image:
+            if staged is None:
+                _LOGGER.info("  transfer: read-back of the staged block failed")
+            else:
+                diff = [a for a in range(len(image)) if staged[a] != image[a]]
+                _LOGGER.warning(
+                    "  transfer: staged copy differs at %d byte(s) (first: @%d "
+                    "0x%02X instead of 0x%02X); not taking it over",
+                    len(diff),
+                    diff[0],
+                    staged[diff[0]],
+                    image[diff[0]],
+                )
+            return False
+
+        command = bytes([0x01, 0x01, 0x04]) + start.to_bytes(2, "little")
+        command += end.to_bytes(2, "little")
+        if not self._mb8_write_retry(
+            snr_hex, TRANSFER_BLOCK, 0, bytes([len(command)]) + command
+        ):
+            _LOGGER.info(
+                "  transfer: take-over command for [%d..%d] failed", start, end
             )
             return False
 
-        _LOGGER.info(
-            "write_motor_parameters: verified OK for %s (%d field(s))",
-            blind.snr_hex,
-            len(patches),
-        )
-        return True
+        time.sleep(TRANSFER_TAKE_OVER_WAIT)
+        for attempt in range(TRANSFER_VERIFY_TRIES):
+            status = self._mb8_read_sync(
+                snr_hex, block=TRANSFER_BLOCK, addr=0, size=1, timeout=3.0
+            )
+            if status is not None and len(status) >= 1 and status[0] == 0:
+                _LOGGER.info(
+                    "  transfer: block 38 [%d..%d] taken over by %s",
+                    start,
+                    end,
+                    snr_hex,
+                )
+                return True
+            _LOGGER.info(
+                "  transfer: take-over of [%d..%d] not confirmed yet (status %s), "
+                "check %d/%d",
+                start,
+                end,
+                status.hex() if status else None,
+                attempt + 1,
+                TRANSFER_VERIFY_TRIES,
+            )
+            time.sleep(TRANSFER_VERIFY_INTERVAL)
+        return False
+
+    def _mb8_write_retry(self, snr_hex, block: int, addr: int, data: bytes) -> bool:
+        """``_mb8_write_sync`` with up to three attempts."""
+        for _ in range(3):
+            if self._mb8_write_sync(
+                snr_hex, block=block, addr=addr, data=data, timeout=3.0
+            ):
+                return True
+        return False
 
     def read_product_info(
         self, blind_id, timeout: float = 3.0, retry: Optional[int] = None
