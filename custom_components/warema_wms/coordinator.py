@@ -39,6 +39,10 @@ from .pywarema.protocol import pos_hex_to_percent
 
 _LOGGER = logging.getLogger(__name__)
 
+# Pauses (seconds) before each pass of the motor parameter refresh. Later
+# passes only ask the devices whose answer is still missing.
+MOTOR_PARAM_REFRESH_DELAYS = (0, 30, 120, 600)
+
 
 @dataclass(frozen=True)
 class BlindState:
@@ -331,15 +335,39 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
     async def async_refresh_motor_params(self) -> None:
         """Read motor parameters (block 38 + block 81) for all blinds.
 
-        Called once at startup after the stick is connected.  Results are
+        Runs in the background after the stick is connected.  Results are
         stored in ``self.motor_params`` and listeners are notified so that
         diagnostic sensor entities can populate their state.
 
-        Failures are logged but do not abort startup.
+        A device that does not answer (the radio is busy right after startup)
+        is asked again in a later pass instead of staying unavailable until
+        the next restart.  Failures are logged but do not abort startup.
         """
-        if not self.stick:
-            return
-        for blind in self.stick.get_blinds():
+        for delay in MOTOR_PARAM_REFRESH_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            if not self.stick:
+                return
+            pending = [
+                blind
+                for blind in self.stick.get_blinds()
+                if self._motor_info_incomplete(blind.snr)
+            ]
+            if not pending:
+                return
+            for blind in pending:
+                await self._refresh_motor_params_for(blind)
+            self.async_update_listeners()
+
+    def _motor_info_incomplete(self, snr: int) -> bool:
+        """True while block 38 or the block 81 info of a device is missing."""
+        params = self.motor_params.get(snr)
+        return params is None or params.software_version is None
+
+    async def _refresh_motor_params_for(self, blind) -> None:
+        """Read whatever is still missing for one device."""
+        params = self.motor_params.get(blind.snr)
+        if params is None:
             try:
                 params = await self.hass.async_add_executor_job(
                     self.stick.read_motor_parameters, blind.snr
@@ -350,23 +378,22 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
                     blind.snr_hex,
                     exc_info=True,
                 )
-                continue
+                return
             if params is None:
-                continue
-            try:
-                sw_ver, dev_type = await self.hass.async_add_executor_job(
-                    self.stick.read_block81_info, blind.snr
-                )
-                params.software_version = sw_ver
-                params.device_type_name = dev_type
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.debug(
-                    "WaremaCoordinator: read_block81_info failed for %s",
-                    blind.snr_hex,
-                    exc_info=True,
-                )
-            self.motor_params[blind.snr] = params
-        self.async_update_listeners()
+                return
+        try:
+            sw_ver, dev_type = await self.hass.async_add_executor_job(
+                self.stick.read_block81_info, blind.snr
+            )
+            params.software_version = sw_ver
+            params.device_type_name = dev_type
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "WaremaCoordinator: read_block81_info failed for %s",
+                blind.snr_hex,
+                exc_info=True,
+            )
+        self.motor_params[blind.snr] = params
 
     async def async_disconnect(self) -> None:
         """Disconnect from the WMS stick."""

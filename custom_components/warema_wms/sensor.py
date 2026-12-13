@@ -626,6 +626,13 @@ class WaremaValanceSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
         )
 
     @property
+    def available(self) -> bool:
+        # A product without this valance reports "not present" (0xFF on the
+        # wire). Show the entity as unavailable instead of a permanent
+        # "unknown".
+        return super().available and self.native_value is not None
+
+    @property
     def native_value(self) -> int | None:
         """Return valance position (0-100 %) or None if not present/available."""
         if not self.coordinator.data:
