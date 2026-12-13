@@ -213,6 +213,16 @@ All notable changes to this project will be documented in this file.
   "Softwareversion" and "Gerätetyp" diagnostic sensors read raw placeholder
   bytes instead of the actual values. The correct address and byte offsets
   were verified against WMS Studio Pro's own read of this block.
+- **The connection to the stick now comes back on its own, however long it
+  was gone.** After a dropped link the integration gave up after five
+  attempts within a few seconds, so a restarted ser2net gateway or a
+  re-plugged stick needed a reload of the integration. It now keeps retrying,
+  with the pause growing to one minute, and logs an error once if the stick
+  stays away. After reconnecting it sets the stick up again (key, channel,
+  network) before resuming the waiting commands, since a re-plugged stick has
+  forgotten that. For `socket://` ports TCP keepalive is switched on, so a
+  gateway that drops off the network without closing the connection is
+  noticed after about a minute instead of never. (issue #25)
 ## [1.8.0] - 2026-08-26
 
 ### Added

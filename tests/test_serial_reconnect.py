@@ -110,6 +110,78 @@ class TestOpenSerial(unittest.TestCase):
         self.assertEqual(kwargs["write_timeout"], 1.0)
 
 
+class FakeSocket:
+    def __init__(self, fail=()):
+        self.options = {}
+        self.fail = set(fail)
+
+    def setsockopt(self, level, option, value):
+        if option in self.fail:
+            raise OSError("not supported")
+        self.options[(level, option)] = value
+
+
+class TestTcpKeepalive(unittest.TestCase):
+    """A gateway that vanishes silently must be noticed (#25)."""
+
+    def _open(self, port_path, port):
+        stick = WmsStick(
+            port=port_path,
+            channel=17,
+            pan_id="ABCD",
+            key="0123456789ABCDEF0123456789ABCDEF",
+            callback=lambda *_: None,
+            auto_open=False,
+        )
+        with patch.multiple(
+            stick_module.serial,
+            create=True,
+            serial_for_url=lambda *a, **k: port,
+            EIGHTBITS=8,
+            PARITY_NONE="N",
+            STOPBITS_ONE=1,
+        ):
+            return stick._open_serial()
+
+    def test_socket_port_gets_keepalive(self):
+        import socket
+
+        port = FakeSerial()
+        port._socket = FakeSocket()
+        self.assertIs(self._open("socket://192.168.1.2:8638", port), port)
+        opts = port._socket.options
+        self.assertEqual(opts[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)], 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertEqual(
+                opts[(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE)],
+                stick_module.TCP_KEEPALIVE_IDLE,
+            )
+            self.assertEqual(
+                opts[(socket.IPPROTO_TCP, socket.TCP_KEEPCNT)],
+                stick_module.TCP_KEEPALIVE_COUNT,
+            )
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            self.assertEqual(
+                opts[(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT)],
+                stick_module.TCP_USER_TIMEOUT_MS,
+            )
+
+    def test_unsupported_option_is_skipped(self):
+        import socket
+
+        port = FakeSerial()
+        port._socket = FakeSocket(fail={getattr(socket, "TCP_KEEPIDLE", -1)})
+        self._open("socket://192.168.1.2:8638", port)
+        self.assertEqual(
+            port._socket.options[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)], 1
+        )
+
+    def test_usb_port_and_missing_socket_are_left_alone(self):
+        port = FakeSerial()
+        self.assertIs(self._open("/dev/ttyUSB0", port), port)
+        self.assertIs(self._open("socket://192.168.1.2:8638", FakeSerial()).is_open, True)
+
+
 class TestSerialFailures(unittest.TestCase):
     """A dead link must trigger a reconnect from both the read and write side."""
 
@@ -200,7 +272,7 @@ class TestSerialFailures(unittest.TestCase):
 
         with patch("pywarema.stick.threading.Timer", TimerSpy), patch.object(
             self.stick, "_open_serial", return_value=FakeSerial()
-        ), patch("pywarema.stick.time.sleep"):
+        ), patch.object(self.stick._stop_event, "wait", return_value=False):
             self.assertTrue(self.stick._reconnect_serial())
 
         self.assertFalse(self.stick._reconnecting)
@@ -211,19 +283,97 @@ class TestSerialFailures(unittest.TestCase):
             TimerSpy.instances[0].callback.__func__, self.stick._process_queue.__func__
         )
 
-    def test_reconnect_gives_up_after_retries(self):
+    def test_reconnect_keeps_trying_with_growing_delay(self):
+        """A gateway that is down for minutes must not end the reader (#25)."""
         self.stick._serial = FakeSerial()
+        delays = []
+        outcomes = [SerialException("Could not open port")] * 8 + [FakeSerial()]
+
+        def fake_wait(delay):
+            delays.append(delay)
+            return False
+
+        with patch("pywarema.stick.threading.Timer", TimerSpy), patch.object(
+            self.stick, "_open_serial", side_effect=outcomes
+        ) as opener, patch.object(self.stick._stop_event, "wait", fake_wait):
+            self.assertTrue(self.stick._reconnect_serial())
+
+        self.assertEqual(opener.call_count, 9)
+        self.assertEqual(delays, [1, 2, 5, 10, 30, 60, 60, 60, 60])
+        self.assertFalse(self.stick._reconnecting)
+
+    def test_status_is_error_while_the_port_stays_away(self):
+        self.stick._serial = FakeSerial()
+        statuses = []
+
+        def fake_open():
+            statuses.append(self.stick.status)
+            if len(statuses) <= 6:
+                raise SerialException("Connection refused")
+            return FakeSerial()
+
+        with patch("pywarema.stick.threading.Timer", TimerSpy), patch.object(
+            self.stick, "_open_serial", side_effect=fake_open
+        ), patch.object(self.stick._stop_event, "wait", return_value=False):
+            self.assertTrue(self.stick._reconnect_serial())
+
+        # Status flips to "error" after RECONNECT_REPORT_AFTER (5) failures.
+        self.assertNotEqual(statuses[4], "error")
+        self.assertEqual(statuses[5], "error")
+
+    def test_reconnect_stops_when_the_stick_is_stopped(self):
+        self.stick._serial = FakeSerial()
+        calls = []
+
+        def fake_wait(_delay):
+            calls.append(1)
+            return len(calls) >= 3  # disconnect() during the third wait
 
         with patch.object(
-            self.stick,
-            "_open_serial",
-            side_effect=SerialException("Could not open port"),
-        ) as opener, patch("pywarema.stick.time.sleep"):
+            self.stick, "_open_serial", side_effect=SerialException("refused")
+        ) as opener, patch.object(self.stick._stop_event, "wait", fake_wait):
             self.assertFalse(self.stick._reconnect_serial())
 
-        self.assertEqual(opener.call_count, 5)
-        self.assertEqual(self.stick.status, "error")
+        self.assertEqual(opener.call_count, 2)
         self.assertFalse(self.stick._reconnecting)
+
+    def test_unexpected_error_is_logged_and_retried(self):
+        self.stick._serial = FakeSerial()
+        outcomes = [ValueError("bug"), FakeSerial()]
+
+        with patch("pywarema.stick.threading.Timer", TimerSpy), patch.object(
+            self.stick, "_open_serial", side_effect=outcomes
+        ) as opener, patch.object(
+            self.stick._stop_event, "wait", return_value=False
+        ), self.assertLogs("pywarema.stick", level="ERROR") as logs:
+            self.assertTrue(self.stick._reconnect_serial())
+
+        self.assertEqual(opener.call_count, 2)
+        self.assertIn("Unexpected error", logs.output[0])
+
+    def test_reconnect_queues_the_init_sequence_first(self):
+        """A re-plugged stick has lost key and channel: init runs before
+        the commands that waited for the link."""
+        self.stick._serial = FakeSerial()
+        waiting = _message()
+        self.stick._msg_queue.append(waiting)
+
+        with patch("pywarema.stick.threading.Timer", TimerSpy), patch.object(
+            self.stick, "_open_serial", return_value=FakeSerial()
+        ), patch.object(self.stick._stop_event, "wait", return_value=False):
+            self.assertTrue(self.stick._reconnect_serial())
+
+        self.assertEqual(
+            [m.cmd for m in self.stick._msg_queue],
+            [
+                "stickGetName",
+                "stickGetVersion",
+                "stickSetKey",
+                "stickSwitchChannel",
+                "blindGetPos",
+            ],
+        )
+        self.assertIs(self.stick._msg_queue[-1], waiting)
 
 
 if __name__ == "__main__":
