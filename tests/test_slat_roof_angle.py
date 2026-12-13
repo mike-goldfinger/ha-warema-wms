@@ -61,13 +61,13 @@ class TestDefaultRangeUnchanged(unittest.TestCase):
 class TestSlatRoofRange(unittest.TestCase):
     """Slat-roof motors use dataTypeId 292 ("angle-45+90"): bytes 82..217."""
 
-    def test_endpoints_match_studio_datatype_292(self):
+    def test_endpoints_match_datatype_292(self):
         self.assertEqual(
             angle_percent_to_hex(-100, min_angle=-45, max_angle=90), "52"
-        )  # 82 dec = studio minValue
+        )  # 82 dec = minValue
         self.assertEqual(
             angle_percent_to_hex(100, min_angle=-45, max_angle=90), "D9"
-        )  # 217 dec = studio maxValue
+        )  # 217 dec = maxValue
 
     def test_decode_endpoints(self):
         self.assertEqual(angle_hex_to_percent("52", min_angle=-45, max_angle=90), -100)
@@ -95,9 +95,8 @@ class TestSlatRoofRange(unittest.TestCase):
 class TestPositionLessTiltCommand(unittest.TestCase):
     """Tilt-only actuators (no position axis) need pos=None to send 0xFF.
 
-    Verified against WMS Studio Pro's INVALID_MANUAL_CMD_SETTINGS
-    (setting0..3 = 255), the sentinel it uses for "leave this byte alone" on
-    every settings byte of a manual command frame, not just the angle.
+    255 is the sentinel for "leave this byte alone" on every settings byte
+    of a manual command frame, not just the angle.
     """
 
     def test_pos_none_encodes_as_sentinel(self):

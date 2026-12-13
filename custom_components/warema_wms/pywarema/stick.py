@@ -119,7 +119,7 @@ DEFAULT_TIMEOUT = 2.0
 DEFAULT_RETRY = -1  # -1 = no retry
 
 # "{R<key mode><transmission mode>": key 0 = factory key, 1 = network key;
-# transmission 1 = P2P, 6 = WideP2P (Studio: EWMSKeyMode / EWMSTransmissionMode).
+# transmission 1 = P2P, 6 = WideP2P.
 DEFAULT_RADIO_MODE = "06"
 PROBE_RADIO_MODES = ("11", "16", "01", DEFAULT_RADIO_MODE)
 # Devices that never joined a network listen on the broadcast PAN with the factory key.
@@ -291,7 +291,7 @@ class Blind:
     is_with_blinds: bool | None = None  # True if the motor has tilting slats
     # Two digits after "{R" in unicast frames: key mode + transmission mode.
     # Radio motors answer the factory key ("06"); some actuators (dimmers)
-    # only answer the network key ("11"), as WMS Studio Pro uses by default.
+    # only answer the network key ("11").
     radio_mode: str = DEFAULT_RADIO_MODE
     # Real tilt-angle range in degrees, read from Block 38 (productSettings).
     # None means "not yet read" - callers fall back to the WMS_ANGLE default
@@ -1332,8 +1332,7 @@ class WmsStick:
         Returns a ``(software_version, device_type_name)`` tuple.  Both values
         may be ``None`` if the read fails or the device does not support Block 81.
 
-        Layout verified against WMS Studio Pro's own read of this block
-        (``ReadDeviceMetaDataConvBlock81Conv``): starting at ``SW_INFO_ADDR``
+        Layout checked against real hardware logs: starting at ``SW_INFO_ADDR``
         (24), the software version is an 11-char Latin-1 string at offset 0
         and the device-type byte is at ``SW_INFO_DEVICE_TYPE_OFFSET`` (19).
         """

@@ -1,8 +1,7 @@
 """Tests for per-device key/transmission mode ("{R<key><transmission>").
 
-WMS Studio Pro addresses networked devices with the network key (Key1 + P2P,
-"R11") and falls back to the factory key on the broadcast PAN for devices that
-never joined. Radio motors also answer the factory key on the network PAN
+Networked devices are addressed with the network key (Key1 + P2P, "R11");
+devices that never joined answer the factory key on the broadcast PAN. Radio motors also answer the factory key on the network PAN
 ("R06"), dimming actuators apparently do not. See issue #8.
 """
 

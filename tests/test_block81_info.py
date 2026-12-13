@@ -1,7 +1,6 @@
 """Tests for decoding Block 81 (firmware/device-type info).
 
-Layout verified against WMS Studio Pro's own read of this block
-(ReadDeviceMetaDataConvBlock81Conv): 32 bytes starting at address 24, with
+Layout checked against real hardware logs: 32 bytes starting at address 24, with
 the software version as an 11-char Latin-1 string at offset 0 and the
 device-type byte at offset 19. See issue #8.
 """
@@ -28,7 +27,7 @@ from pywarema.stick import WmsStick  # noqa: E402
 
 
 class TestBlock81Info(unittest.TestCase):
-    """read_block81_info must use the Studio-verified address and offsets."""
+    """read_block81_info must use the verified address and offsets."""
 
     def setUp(self):
         self.stick = WmsStick(
@@ -41,7 +40,7 @@ class TestBlock81Info(unittest.TestCase):
         )
         self.stick.blind_add(1984827, "Test motor")
 
-    def test_reads_studio_verified_address_and_size(self):
+    def test_reads_verified_address_and_size(self):
         with patch.object(
             self.stick, "_mb8_read_sync", return_value=bytes(32)
         ) as mock_read:
