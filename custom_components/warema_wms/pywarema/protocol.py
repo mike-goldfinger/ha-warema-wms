@@ -264,10 +264,11 @@ PRODUCT_TYPES_WITH_OTHER_PARAM_LAYOUT: set[int] = {
     30,  # FloatingOutput
 }
 
-# Slat-roof motors (Lamellendach): verified against WMS Studio Pro's own
-# decrypted PLists (issue #7). common/manualOperation/scene keep the same
-# addresses as the standard layout - only productSettings differs, and is
-# much shorter (no run/calibration times, since there is no position axis).
+# Slat-roof motors (Lamellendach): the device's own parameter layout,
+# checked against real hardware logs (issue #7). common/manualOperation/scene
+# keep the same addresses as the standard layout - only productSettings
+# differs, and is much shorter (no run/calibration times, since there is no
+# position axis).
 # minAngle/maxAngle sit at 463/464 here, not 472/473, and use dataTypeId 292
 # ("angle-45+90": bytes 82..217 = -45°..+90°) instead of the standard layout's
 # dataTypeId 263 ("angle0+80": bytes 127..207 = 0°..+80°).
