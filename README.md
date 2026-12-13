@@ -286,7 +286,7 @@ entities are unaffected).
 ### Sensor entities
 
 If a WMS weather station (device type `06`) is on the network, its periodic
-sensor broadcasts are decoded into a dedicated *Sensor &lt;SNR&gt;* device:
+sensor broadcasts are decoded into a dedicated *Weather station &lt;SNR&gt;* device:
 
 | Entity | Unit | Device class |
 |--------|------|--------------|

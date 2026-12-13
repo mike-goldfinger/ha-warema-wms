@@ -111,7 +111,7 @@ class SensorBroadcastDecodeTest(unittest.TestCase):
         self.assertFalse(p["present"]["temp_outdoor"])
 
     def test_air_pressure_is_raw(self):
-        # WMS Studio registry 41 (atmosphericPressure): raw, no scaling/offset.
+        # Air pressure is transmitted raw, without scaling or offset.
         # Slot 14 = 0x64 -> 100, and 0x00 -> 0 (not 500).
         slots_at_100 = "FF" * 14 + "64" + "FF" * 17
         p = decode_frame(
@@ -125,6 +125,27 @@ class SensorBroadcastDecodeTest(unittest.TestCase):
             "{r" + SNR_HEX + "7080" + "00" + slots_at_zero + "}"
         )["params"]
         self.assertEqual(p["values"]["air_pressure"], 0)
+
+
+class SensorRegistryIdTest(unittest.TestCase):
+    """The registry IDs must not change: history and automations hang on them."""
+
+    def test_ids_of_existing_entities_are_unchanged(self):
+        from pywarema.device_types import (
+            SENSOR_ID_PREFIX,
+            SENSOR_REMOVED_UNIQUE_ID_SUFFIXES,
+            SENSOR_UNIQUE_ID_SUFFIX,
+        )
+
+        # As created by every release so far: warema_wms_weather_<snr>_<suffix>.
+        self.assertEqual(SENSOR_ID_PREFIX, "weather")
+        self.assertEqual(SENSOR_UNIQUE_ID_SUFFIX["temp_outdoor"], "temp")
+        self.assertEqual(SENSOR_UNIQUE_ID_SUFFIX["wind"], "wind")
+        self.assertEqual(SENSOR_UNIQUE_ID_SUFFIX["battery"], "battery")
+        self.assertEqual(SENSOR_UNIQUE_ID_SUFFIX["rain"], "rain")
+        # The old combined brightness is gone and must not be reused.
+        self.assertIn("lumen", SENSOR_REMOVED_UNIQUE_ID_SUFFIXES)
+        self.assertNotIn("lumen", SENSOR_UNIQUE_ID_SUFFIX.values())
 
 
 if __name__ == "__main__":

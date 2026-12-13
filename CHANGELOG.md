@@ -154,6 +154,17 @@ All notable changes to this project will be documented in this file.
   become *unavailable* instead of showing a bogus value. (issue #17)
 - **Wind speed was reported at twice the real value.** The broadcast counts
   in 0.5 m/s steps, matching what WMS Studio displays. (issue #17)
+- **Weather station temperature was 5 °C too low.** The value is sent in
+  0.5 °C steps starting at −40 °C, not −35 °C. Existing temperature entities
+  keep their history and jump up by 5 °C with this version. (PR #32)
+- **Weather station brightness is no longer a made-up lux value.** The
+  broadcast carries separate brightness channels and a dusk value; the old
+  "Brightness (lx)" combined two of them. *Brightness* is now the first
+  brightness channel (0–100) and *Dusk* is a new sensor (0–500), both without
+  a unit because the device does not define one. The old lux entity is removed
+  automatically; automations that used it need the new entity. All other
+  weather-station entities keep their IDs. Rain now reads the precipitation
+  value (anything above 0 is rain). (PR #32, issue #17)
 - **No more `via_device` deprecation warning.** Every entity linked its device
   to a hub device that this integration never registers, which Home Assistant
   2026.8+ reports as a deprecated `via_device` call (removal in 2027.8). The

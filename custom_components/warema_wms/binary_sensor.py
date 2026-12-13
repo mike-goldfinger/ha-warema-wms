@@ -24,6 +24,8 @@ from .const import (
     CONF_DEVICES,
     DOMAIN,
     SIGNAL_NEW_SENSOR,
+    sensor_device_identifier,
+    sensor_unique_id,
 )
 from .coordinator import WaremaCoordinator
 
@@ -150,7 +152,7 @@ class WaremaRainSensor(CoordinatorEntity[WaremaCoordinator], BinarySensorEntity)
 
         self._attr_translation_key = "sensor_rain"
         self._attr_icon = "mdi:weather-rainy"
-        self._attr_unique_id = f"{DOMAIN}_sensor_{snr}_rain"
+        self._attr_unique_id = sensor_unique_id(snr, "rain")
 
     def _get_state(self):
         return self.coordinator.sensor_data.get(self._snr)
@@ -160,10 +162,10 @@ class WaremaRainSensor(CoordinatorEntity[WaremaCoordinator], BinarySensorEntity)
         state = self._get_state()
         snr_hex = state.snr_hex if state else ""
         return DeviceInfo(
-            identifiers={(DOMAIN, f"sensor_{self._snr}")},
-            name=f"Sensor {self._snr}",
+            identifiers={sensor_device_identifier(self._snr)},
+            name=f"Weather station {self._snr}",
             manufacturer="Warema",
-            model="Sensor",
+            model="Weather station",
             serial_number=snr_hex or None,
         )
 

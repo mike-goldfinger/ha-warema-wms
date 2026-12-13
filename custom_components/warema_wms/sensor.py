@@ -25,6 +25,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -35,8 +36,11 @@ from .const import (
     COVER_DEVICE_TYPES,
     CONF_DEVICES,
     DOMAIN,
+    SENSOR_REMOVED_UNIQUE_ID_SUFFIXES,
     SIGNAL_NEW_SENSOR,
     SUPPORTED_DEVICE_TYPES,
+    sensor_device_identifier,
+    sensor_unique_id,
 )
 from .coordinator import WaremaCoordinator
 
@@ -224,6 +228,15 @@ async def async_setup_entry(
         if snr in added_stations:
             return
         added_stations.add(snr)
+        # The combined "lux" brightness of earlier versions no longer exists;
+        # drop its entity instead of leaving it behind as unavailable.
+        registry = er.async_get(hass)
+        for suffix in SENSOR_REMOVED_UNIQUE_ID_SUFFIXES:
+            stale = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{DOMAIN}_weather_{snr}_{suffix}"
+            )
+            if stale:
+                registry.async_remove(stale)
         async_add_entities(
             WaremaWeatherSensor(coordinator, snr, entry.entry_id, *defn)
             for defn in _WEATHER_SENSOR_DEFS
@@ -380,7 +393,7 @@ class WaremaWeatherSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
         self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_icon = icon
-        self._attr_unique_id = f"{DOMAIN}_sensor_{snr}_{attr}"
+        self._attr_unique_id = sensor_unique_id(snr, attr)
         if device_class is SensorDeviceClass.BATTERY:
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -392,10 +405,10 @@ class WaremaWeatherSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
         state = self._get_state()
         snr_hex = state.snr_hex if state else ""
         return DeviceInfo(
-            identifiers={(DOMAIN, f"sensor_{self._snr}")},
-            name=f"Sensor {self._snr}",
+            identifiers={sensor_device_identifier(self._snr)},
+            name=f"Weather station {self._snr}",
             manufacturer="Warema",
-            model="Sensor",
+            model="Weather station",
             serial_number=snr_hex or None,
         )
 
