@@ -1824,7 +1824,9 @@ class WmsStick:
             return MotorWriteResult.FAILED
         missing = [a for a in sorted(changed) if verify[a] != expected[a]]
         foreign = [
-            a for a in range(BLOCK_38_SIZE) if a not in changed and verify[a] != current[a]
+            a
+            for a in range(BLOCK_38_SIZE)
+            if a not in changed and verify[a] != current[a]
         ]
         if foreign:
             _LOGGER.error(
@@ -1923,7 +1925,9 @@ class WmsStick:
         if not self._mb8_write_retry(
             snr_hex, TRANSFER_BLOCK, 0, bytes([len(command)]) + command
         ):
-            _LOGGER.info("  transfer: take-over command for [%d..%d] failed", start, end)
+            _LOGGER.info(
+                "  transfer: take-over command for [%d..%d] failed", start, end
+            )
             return False
 
         time.sleep(TRANSFER_TAKE_OVER_WAIT)

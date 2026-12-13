@@ -1633,9 +1633,7 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
             coordinator.stick.write_motor_parameters, self._fw_selected_snr, new
         )
         if result is MotorWriteResult.SIDE_EFFECTS:
-            return self._show_firmware_form(
-                cur, errors={"base": "write_side_effects"}
-            )
+            return self._show_firmware_form(cur, errors={"base": "write_side_effects"})
         if not result:
             return self._show_firmware_form(cur, errors={"base": "write_failed"})
         if result is MotorWriteResult.STORED_ONLY:
@@ -1653,7 +1651,9 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(
                 title="", data=dict(self.config_entry.options)
             )
-        return self.async_show_form(step_id="firmware_stored", data_schema=vol.Schema({}))
+        return self.async_show_form(
+            step_id="firmware_stored", data_schema=vol.Schema({})
+        )
 
     @staticmethod
     def _build_firmware_schema(cur, reset: list[str] | None = None) -> vol.Schema:
