@@ -1,11 +1,11 @@
 """Tests for device-specific tilt-angle scaling (issue #7).
 
 Slat-roof motors (Lamellendach, product types 27/28/29) have a real tilt
-range of -45..+90 degrees (WMS Studio Pro dataTypeId 292, "angle-45+90"),
+range of -45..+90 degrees (dataTypeId 292, "angle-45+90"),
 not the -75..+75 assumed by the previous fixed-constant implementation
 (dataTypeId 263 for venetian blinds, "angle0+80": 0..+80 - itself not
 symmetric either, but the default keeps the historical behaviour). Verified
-against the decrypted WMS Studio Pro PLists and against real hardware logs
+against the device's own parameter layout and against real hardware logs
 from issue #7 (motor 3B491E: byte 0x52=82 at fully closed, 0xCA=202/0xD9=217
 near/at fully open).
 

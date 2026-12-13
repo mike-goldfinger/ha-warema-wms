@@ -1173,10 +1173,11 @@ class WmsStick:
         Slat-roof motors lay out block 38 differently from the standard
         actuator layout: there is no position axis, so productSettings is
         much shorter and minAngle/maxAngle sit at addresses 463/464 instead
-        of 472/473 - verified against WMS Studio Pro's own decrypted PLists
-        (issue #7). The other fields (run/calibration times, tilting steps,
-        motor rotation) either don't exist for this product or aren't needed
-        for tilt scaling, so only the two angle bytes are read.
+        of 472/473 - the device's own parameter layout, checked against real
+        hardware logs (issue #7). The other fields (run/calibration times,
+        tilting steps, motor rotation) either don't exist for this product
+        or aren't needed for tilt scaling, so only the two angle bytes are
+        read.
 
         Also updates ``blind.min_angle``/``blind.max_angle`` directly so the
         live position-poll callback can scale ``angle_raw`` correctly without
