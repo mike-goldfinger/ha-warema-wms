@@ -50,6 +50,7 @@ from .protocol import (
     ADDR_SLAT_ROOF_MIN_ANGLE,
     ADDR_TILTING_STEPS,
     ADDR_TILTING_TIME,
+    CLEARABLE_MOTOR_PARAMS,
     SUPPORTED_DEVICE_TYPES,
     MOTOR_PARAM_BLOCK,
     PRODUCT_ADDR,
@@ -1500,13 +1501,15 @@ class WmsStick:
           1. Read the full block-38 snapshot (496 bytes) from the device - used
              only to log the old values, skip no-op writes, and confirm the motor
              is reachable. The snapshot is NOT written back.
-          2. Build the list of (addr, byte) changes for the user-requested fields.
+          2. Build the list of (addr, byte) changes for the user-requested fields
+             (plus 0xFF for the fields in ``params.clear``).
           3. For each byte that actually differs, issue a direct MB8 write to
              block 38 at that exact address (length-prefixed single byte).
           4. Read back block 38 and verify each written byte.
 
-        Only fields where the corresponding attribute is not ``None`` are
-        written - every other byte on the device is left completely untouched.
+        Only fields where the corresponding attribute is not ``None`` (or that
+        are listed in ``clear``) are written - every other byte on the device is
+        left completely untouched.
 
         Earlier versions staged a full 496-byte snapshot into block 8 and
         committed it atomically ("transfer block"). That path proved unreliable
@@ -1679,6 +1682,16 @@ class WmsStick:
                     1 if params.motor_rotation else 0,
                 )
             )
+        # Fields reset to the device's "not set" state (issue #35).
+        clear_addr = {
+            "comfort_position": ADDR_COMFORT_POSITION,
+            "comfort_angle": ADDR_COMFORT_SLAT_ANGLE,
+            "absent_position": ADDR_ABSENT_POSITION,
+            "absent_angle": ADDR_ABSENT_SLAT_ANGLE,
+        }
+        for label in sorted(params.clear & CLEARABLE_MOTOR_PARAMS):
+            if getattr(params, label) is None:
+                patches.append((label, clear_addr[label], 0xFF))
         # software_version and device_type_name are read-only – never patched.
 
         if not patches:
