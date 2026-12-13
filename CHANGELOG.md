@@ -59,6 +59,9 @@ All notable changes to this project will be documented in this file.
   answering again.
 
 ### Fixed
+- **Valance sensors of a product without a valance show "unavailable".**
+  "Valance 1" / "Valance 2" used to sit at "unknown" forever on venetian
+  blinds and other products that have no valance.
 - **"Software version" and "Device type" no longer stay empty until the next
   restart.** The motor parameters and the device info are read once in the
   background after startup, when the radio is busy; a device that did not
