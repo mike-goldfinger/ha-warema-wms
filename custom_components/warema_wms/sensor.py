@@ -328,6 +328,18 @@ class WaremaWmsSensor(
         state = self._get_blind_state()
         if state and state.position >= 0:
             return state.position if self._key == "position" else state.angle
+        if (
+            self._key == "position"
+            and state is not None
+            and state.responding
+            and state.position < 0
+        ):
+            # The receiver answers and says it does not know its position
+            # (FFFF, e.g. after taking over new run times). Show "unknown"
+            # like the cover entity instead of the last known value - see
+            # issue #34. The angle sensor keeps its cached value: tilt-only
+            # actuators never report a position at all.
+            return None
         return self._cached_value
 
 
