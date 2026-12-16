@@ -59,6 +59,19 @@ All notable changes to this project will be documented in this file.
   answering again.
 
 ### Fixed
+- **"Comfort position" now sets the comfort scene.** The motor parameter
+  dialog wrote the comfort position and its slat angle into the first of the
+  numbered scenes instead of the comfort scene that the comfort button on the
+  handheld recalls. They now go to the comfort scene. A value set with an
+  earlier version is still stored in that first scene; set the comfort
+  position again to put it where it belongs.
+- **No slat parameters for products without slats.** Roller shutters,
+  awnings and the other products without slats have no slat angles, tilting
+  time or tilting steps; the receiver keeps unused placeholder bytes there
+  and ignores writes to them. The motor parameter dialog no longer offers
+  these fields for such a product, and they are not written even if
+  requested. Devices whose product type has not been read yet still show
+  them. (issue #35)
 - **Valance sensors of a product without a valance show "unavailable".**
   "Valance 1" / "Valance 2" used to sit at "unknown" forever on venetian
   blinds and other products that have no valance.
