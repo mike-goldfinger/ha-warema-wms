@@ -234,8 +234,8 @@ def angle_hex_to_percent(
 #   manualOperation.settingDown.position  block 38 addr 301: byte = pct * 2
 #   manualOperation.settingDown.slatAngle block 38 addr 302: byte = deg + 127
 #   manualOperation.dwellTimeManualScene  block 38 addr 305: byte = minutes (unit TBC)
-#   scene.scene0.position                 block 38 addr 307: byte = pct * 2
-#   scene.scene0.slatAngle                block 38 addr 308: byte = deg + 127
+#   scene.comfort.position                block 38 addr 435: byte = pct * 2
+#   scene.comfort.slatAngle               block 38 addr 436: byte = deg + 127
 #   common.isAbsent                       block 38 addr 1:   byte = 0/1
 #
 # 0xFF in any byte is the sentinel for "unset / not configured" - we map it
@@ -292,6 +292,38 @@ def has_slat_roof_param_layout(product_type: int | None) -> bool:
     return product_type in PRODUCT_TYPES_WITH_SLAT_ROOF_PARAM_LAYOUT
 
 
+# Motor parameters that only exist on products with slats. On every other
+# product (roller shutters, awnings, ...) block 38 keeps unused placeholder
+# bytes at these addresses: the receiver does not act on them and does not
+# even take them over from the transfer block (issue #35).
+SLAT_MOTOR_PARAMS = frozenset(
+    {
+        "manual_angle",
+        "comfort_angle",
+        "absent_angle",
+        "tilting_time",
+        "min_angle",
+        "max_angle",
+        "tilting_steps",
+    }
+)
+
+
+def has_slat_params(product_type: int | None, is_with_blinds: bool | None) -> bool:
+    """Return True when the device's block 38 holds slat-angle parameters.
+
+    The parameter layout follows the product type; the device's own
+    isWithBlinds flag is only used when the product type is unknown. With
+    neither known, the slat parameters stay available (the behaviour before
+    this check existed).
+    """
+    if product_type is not None:
+        return product_type in PRODUCT_TYPES_WITH_TILT
+    if is_with_blinds is not None:
+        return bool(is_with_blinds)
+    return True
+
+
 # Tilt range a slat-roof motor is assumed to have until its own minAngle/
 # maxAngle have been read: the full span of the louvre-angle data type
 # (bytes 82..217 = -45..+90 degrees). A real motor may stop short of the
@@ -322,8 +354,11 @@ ADDR_MANUAL_POSITION = 301
 ADDR_MANUAL_SLAT_ANGLE = 302
 ADDR_MANUAL_DUMMY = 303
 ADDR_MANUAL_DWELL_TIME = 305
-ADDR_COMFORT_POSITION = 307  # scene.scene0.position
-ADDR_COMFORT_SLAT_ANGLE = 308  # scene.scene0.slatAngle
+# The comfort scene the handheld's comfort button recalls. Until now these
+# pointed at 307/308, which is scene0 - the first of the 32 numbered scenes,
+# not the comfort scene.
+ADDR_COMFORT_POSITION = 435  # scene.comfort.position
+ADDR_COMFORT_SLAT_ANGLE = 436  # scene.comfort.slatAngle
 ADDR_ABSENT_POSITION = 439  # scene.absent.position
 ADDR_ABSENT_SLAT_ANGLE = 440  # scene.absent.slatAngle
 ADDR_RUN_TIME_UP = 463  # productSettings.runTimeUp (seconds)

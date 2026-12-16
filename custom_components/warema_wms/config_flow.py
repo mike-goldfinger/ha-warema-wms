@@ -1570,14 +1570,35 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
             None,
         )
         device_name = self._device_label(selected) if selected else ""
-        from .pywarema.protocol import suggested_motor_param_reset
+        from .pywarema.protocol import SLAT_MOTOR_PARAMS, suggested_motor_param_reset
 
+        with_slats = self._fw_selected_has_slats()
         reset = suggested_motor_param_reset(self._fw_current_params, prefill)
+        if not with_slats:
+            reset = [name for name in reset if name not in SLAT_MOTOR_PARAMS]
         return self.async_show_form(
             step_id="firmware_params",
-            data_schema=self._build_firmware_schema(prefill, reset),
+            data_schema=self._build_firmware_schema(prefill, reset, with_slats),
             errors=errors or {},
             description_placeholders={"device_name": device_name},
+        )
+
+    def _fw_selected_has_slats(self) -> bool:
+        """Whether the selected device's parameters include slat angles."""
+        from .pywarema.protocol import has_slat_params
+
+        selected = next(
+            (
+                d
+                for d in self._configurable_devices()
+                if int(d["snr"]) == self._fw_selected_snr
+            ),
+            None,
+        )
+        if selected is None:
+            return True
+        return has_slat_params(
+            selected.get("product_type"), selected.get("is_with_blinds")
         )
 
     async def async_step_firmware_params(
@@ -1607,6 +1628,19 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                 flat.update(value)
             else:
                 flat[key] = value
+
+        # A device without slats has no slat parameters (placeholder bytes),
+        # so the form leaves them out; drop them here too in case they come
+        # back anyway, e.g. pre-selected in the reset list.
+        from .pywarema.protocol import MOTOR_PARAM_RESET_KEY, SLAT_MOTOR_PARAMS
+
+        if not self._fw_selected_has_slats():
+            for name in SLAT_MOTOR_PARAMS:
+                flat.pop(name, None)
+            if flat.get(MOTOR_PARAM_RESET_KEY):
+                flat[MOTOR_PARAM_RESET_KEY] = [
+                    n for n in flat[MOTOR_PARAM_RESET_KEY] if n not in SLAT_MOTOR_PARAMS
+                ]
 
         # Build a MotorParameters with only the changed fields and write.
         # Numeric fields the device has not set (0xFF, read as None) are shown
@@ -1656,7 +1690,9 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
         )
 
     @staticmethod
-    def _build_firmware_schema(cur, reset: list[str] | None = None) -> vol.Schema:
+    def _build_firmware_schema(
+        cur, reset: list[str] | None = None, with_slats: bool = True
+    ) -> vol.Schema:
         """Build the firmware-params form schema, prefilled from ``cur``.
 
         Numeric fields use ``NumberSelector`` in BOX mode (input fields, not
@@ -1670,11 +1706,16 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
         The reset list (MOTOR_PARAM_RESET_KEY) sits outside the sections so it
         is always visible; ``reset`` pre-selects fields there (used when a copy
         source has comfort/away values unset that the target has).
+
+        ``with_slats=False`` leaves out every slat parameter (angles, tilting
+        time and steps): on a product without slats those addresses are
+        unused placeholder bytes.
         """
         from .pywarema.protocol import (
             CLEARABLE_MOTOR_PARAMS,
             MOTOR_PARAM_BOOL_FALLBACK,
             MOTOR_PARAM_RESET_KEY,
+            SLAT_MOTOR_PARAMS,
         )
 
         def num(lo, hi, step=1, unit=None) -> NumberSelector:
@@ -1711,26 +1752,29 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
         def sect(schema: dict) -> section:
             return section(vol.Schema(schema), {"collapsed": True})
 
+        def slat(fields: dict) -> dict:
+            return fields if with_slats else {}
+
         return vol.Schema(
             {
                 vol.Required("manual"): sect(
                     {
                         opt("manual_position"): num(0, 100, unit="%"),
-                        opt("manual_angle"): num(0, 75, unit="°"),
+                        **slat({opt("manual_angle"): num(0, 75, unit="°")}),
                         opt("manual_dwell_time"): num(0, 254),
                     }
                 ),
                 vol.Required("comfort"): sect(
                     {
                         opt("comfort_position"): num(0, 100, unit="%"),
-                        opt("comfort_angle"): num(0, 75, unit="°"),
+                        **slat({opt("comfort_angle"): num(0, 75, unit="°")}),
                         flag("comfort_auto_enabled"): BooleanSelector(),
                     }
                 ),
                 vol.Required("absent"): sect(
                     {
                         opt("absent_position"): num(0, 100, unit="%"),
-                        opt("absent_angle"): num(0, 75, unit="°"),
+                        **slat({opt("absent_angle"): num(0, 75, unit="°")}),
                     }
                 ),
                 vol.Required("travel"): sect(
@@ -1741,12 +1785,16 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                         opt("calibration_down"): num(0, 254, unit="s"),
                     }
                 ),
-                vol.Required("slats"): sect(
+                **slat(
                     {
-                        opt("tilting_time"): num(0, 50.8, step=0.2, unit="s"),
-                        opt("min_angle"): num(-127, 127, unit="°"),
-                        opt("max_angle"): num(-127, 127, unit="°"),
-                        opt("tilting_steps"): num(0, 254),
+                        vol.Required("slats"): sect(
+                            {
+                                opt("tilting_time"): num(0, 50.8, step=0.2, unit="s"),
+                                opt("min_angle"): num(-127, 127, unit="°"),
+                                opt("max_angle"): num(-127, 127, unit="°"),
+                                opt("tilting_steps"): num(0, 254),
+                            }
+                        ),
                     }
                 ),
                 vol.Required("misc"): sect(
@@ -1759,7 +1807,11 @@ class WaremaWmsOptionsFlow(config_entries.OptionsFlow):
                     description={"suggested_value": list(reset or [])},
                 ): SelectSelector(
                     SelectSelectorConfig(
-                        options=sorted(CLEARABLE_MOTOR_PARAMS),
+                        options=sorted(
+                            CLEARABLE_MOTOR_PARAMS
+                            if with_slats
+                            else CLEARABLE_MOTOR_PARAMS - SLAT_MOTOR_PARAMS
+                        ),
                         multiple=True,
                         mode=SelectSelectorMode.LIST,
                         translation_key=MOTOR_PARAM_RESET_KEY,

@@ -32,11 +32,13 @@ sys.path.insert(
 
 from pywarema.protocol import (  # noqa: E402
     ADDR_ABSENT_POSITION,
+    ADDR_ABSENT_SLAT_ANGLE,
     ADDR_COMFORT_POSITION,
     ADDR_COMFORT_SLAT_ANGLE,
     ADDR_RUN_TIME_DOWN,
     ADDR_RUN_TIME_UP,
     MOTOR_PARAM_FIELDS,
+    SLAT_MOTOR_PARAMS,
     MOTOR_PARAM_RESET_KEY,
     MotorParameters,
     diff_motor_parameters,
@@ -413,6 +415,83 @@ class TestWriteMotorParameters(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(device.writes, [])
         self.assertEqual(device.block38[ADDR_RUN_TIME_UP], 0x3C)
+
+    # Comfort scene and products without slats ---------------------------
+    SCENE0_POSITION = 307  # first numbered scene, not the comfort scene
+    SCENE0_SECOND_BYTE = 308
+
+    def test_comfort_goes_to_the_comfort_scene(self):
+        self.assertEqual((ADDR_COMFORT_POSITION, ADDR_COMFORT_SLAT_ANGLE), (435, 436))
+        device = _FakeDevice(self.initial)
+        result = self.run_write(
+            device, MotorParameters(comfort_position=50, comfort_angle=30)
+        )
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        self.assertEqual(
+            self.changed_bytes(device), [ADDR_COMFORT_POSITION, ADDR_COMFORT_SLAT_ANGLE]
+        )
+        self.assertEqual(device.block38[self.SCENE0_POSITION], 0xFF)
+        self.assertEqual(device.block38[self.SCENE0_SECOND_BYTE], 0xFF)
+
+    def _roller_shutter(self):
+        blind = self.stick._get_blind(SNR)
+        blind.product_type = 2  # RollerShutter
+        blind.is_with_blinds = False
+
+    def test_slat_params_are_not_written_without_slats(self):
+        self._roller_shutter()
+        device = _FakeDevice(self.initial)
+        params = MotorParameters(
+            run_time_up=43,
+            comfort_position=50,
+            comfort_angle=30,
+            manual_angle=10,
+            absent_angle=20,
+            tilting_time=1.2,
+            min_angle=-10,
+            max_angle=70,
+            tilting_steps=4,
+        )
+        result = self.run_write(device, params)
+        self.assertIs(result, MotorWriteResult.APPLIED)
+        self.assertEqual(
+            self.changed_bytes(device), [ADDR_COMFORT_POSITION, ADDR_RUN_TIME_UP]
+        )
+
+    def test_slat_angles_are_not_cleared_without_slats(self):
+        self._roller_shutter()
+        block38 = bytearray(self.initial)
+        block38[ADDR_COMFORT_POSITION] = 0x64
+        block38[ADDR_COMFORT_SLAT_ANGLE] = 0x7F
+        block38[ADDR_ABSENT_SLAT_ANGLE] = 0xCA
+        device = _FakeDevice(bytes(block38))
+        params = MotorParameters(
+            clear=frozenset({"comfort_position", "comfort_angle", "absent_angle"})
+        )
+        self.run_write(device, params)
+        self.assertEqual(device.block38[ADDR_COMFORT_POSITION], 0xFF)
+        self.assertEqual(device.block38[ADDR_COMFORT_SLAT_ANGLE], 0x7F)
+        self.assertEqual(device.block38[ADDR_ABSENT_SLAT_ANGLE], 0xCA)
+
+
+class TestHasSlatParams(unittest.TestCase):
+    def test_product_type_decides(self):
+        from pywarema.protocol import has_slat_params
+
+        self.assertTrue(has_slat_params(0, None))  # ExternalVenetianBlind
+        self.assertTrue(has_slat_params(14, False))  # VerticalLouvreBlind
+        self.assertFalse(has_slat_params(2, None))  # RollerShutter
+        self.assertFalse(has_slat_params(2, True))
+
+    def test_flag_only_when_product_unknown(self):
+        from pywarema.protocol import has_slat_params
+
+        self.assertFalse(has_slat_params(None, False))
+        self.assertTrue(has_slat_params(None, True))
+        self.assertTrue(has_slat_params(None, None))
+
+    def test_slat_fields_exist(self):
+        self.assertLessEqual(SLAT_MOTOR_PARAMS, set(MOTOR_PARAM_FIELDS))
 
 
 if __name__ == "__main__":

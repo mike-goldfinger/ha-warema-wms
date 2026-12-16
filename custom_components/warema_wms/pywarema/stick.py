@@ -53,6 +53,7 @@ from .protocol import (
     ADDR_TILTING_STEPS,
     ADDR_TILTING_TIME,
     CLEARABLE_MOTOR_PARAMS,
+    SLAT_MOTOR_PARAMS,
     SUPPORTED_DEVICE_TYPES,
     MOTOR_PARAM_BLOCK,
     PRODUCT_ADDR,
@@ -63,6 +64,7 @@ from .protocol import (
     SW_INFO_DEVICE_TYPE_OFFSET,
     SW_INFO_SIZE,
     default_angle_range,
+    has_slat_params,
     has_slat_roof_param_layout,
     has_standard_param_layout,
     MotorParameters,
@@ -984,7 +986,7 @@ class WmsStick:
 
         Issues seven parallel MB8 reads covering:
           - manualOperation.settingDown (addrs 301..305)
-          - scene.scene0 / Komfortposition (addrs 307..308)
+          - scene.comfort / Komfortposition (addrs 435..436)
           - common.isAbsent (addr 1)
           - common.isComfortAutoEnabled (addr 2)
           - scene.absent (addrs 439..440)
@@ -1814,6 +1816,17 @@ class WmsStick:
             if getattr(params, label) is None:
                 patches.append((label, clear_addr[label], 0xFF))
         # software_version and device_type_name are read-only – never patched.
+
+        if not has_slat_params(blind.product_type, blind.is_with_blinds):
+            # Placeholder bytes on a product without slats (issue #35).
+            dropped = [p for p in patches if p[0] in SLAT_MOTOR_PARAMS]
+            if dropped:
+                _LOGGER.warning(
+                    "write_motor_parameters: %s has no slats, not writing %s",
+                    blind.snr_hex,
+                    ", ".join(p[0] for p in dropped),
+                )
+                patches = [p for p in patches if p[0] not in SLAT_MOTOR_PARAMS]
 
         if not patches:
             _LOGGER.info(
