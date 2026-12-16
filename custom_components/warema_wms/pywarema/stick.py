@@ -117,6 +117,13 @@ SLAT_ROOF_MOVE_RETRY = 29
 SLAT_ROOF_RANGE_READ_ATTEMPTS = 20
 DEFAULT_TIMEOUT = 2.0
 DEFAULT_RETRY = -1  # -1 = no retry
+# A synchronous read or write waits for its answer only once its frame has
+# been sent. Before that it may sit in the queue behind the position polls of
+# every other device (at startup that takes several seconds); this caps how
+# long it waits there. Until now the answer window started at enqueue, and a
+# product info read timed out before it was even sent - see issue #35.
+SYNC_QUEUE_WAIT = 30.0
+SYNC_WAIT_SLICE = 0.05
 
 # "{R<key mode><transmission mode>": key 0 = factory key, 1 = network key;
 # transmission 1 = P2P, 6 = WideP2P.
@@ -904,7 +911,7 @@ class WmsStick:
         on_complete: Optional[Callable] = None,
         retry: Optional[int] = None,
         timeout: Optional[float] = None,
-    ) -> None:
+    ) -> Optional["WmsMessage"]:
         """Read raw bytes from a parameter block on a device.
 
         Sends a generic MB8 read request (opcode 0x8010) and delivers the
@@ -920,13 +927,17 @@ class WmsStick:
             retry: Optional override of the per-message retry count (the
                 default for mb8Read is no retry).
             timeout: Optional override of the per-frame answer window.
+
+        Returns:
+            The queued message (None if the device is unknown), so a
+            synchronous caller can tell when its frame was sent.
         """
         blind = self._get_blind(blind_id)
         if not blind:
             _LOGGER.warning("WmsStick: mb8_read: Cannot find blind '%s'", blind_id)
             if on_complete:
                 on_complete("blind-not-found", None, None)
-            return
+            return None
 
         msg = WmsMessage(
             "mb8Read", blind.snr, {"block": block, "addr": addr, "size": size}
@@ -939,6 +950,7 @@ class WmsStick:
             msg.on_end = on_complete
         self._enqueue(msg)
         threading.Timer(DELAY_MSG_PROC, self._process_queue).start()
+        return msg
 
     def mb8_write(
         self,
@@ -947,7 +959,7 @@ class WmsStick:
         addr: int,
         data,
         on_complete: Optional[Callable] = None,
-    ) -> None:
+    ) -> Optional["WmsMessage"]:
         """Write raw bytes to a parameter block on a device.
 
         Sends a generic MB8 write request (opcode 0x8020). The device echoes
@@ -967,7 +979,7 @@ class WmsStick:
             _LOGGER.warning("WmsStick: mb8_write: Cannot find blind '%s'", blind_id)
             if on_complete:
                 on_complete("blind-not-found", None, None)
-            return
+            return None
 
         msg = WmsMessage(
             "mb8Write", blind.snr, {"block": block, "addr": addr, "data": data}
@@ -976,6 +988,7 @@ class WmsStick:
             msg.on_end = on_complete
         self._enqueue(msg)
         threading.Timer(DELAY_MSG_PROC, self._process_queue).start()
+        return msg
 
     def read_motor_parameters(
         self, blind_id, timeout: float = 8.0
@@ -1016,6 +1029,7 @@ class WmsStick:
 
         params = MotorParameters()
         done = threading.Event()
+        msgs: list = []
         remaining = [6]
         failed = [False]
 
@@ -1090,50 +1104,62 @@ class WmsStick:
                 params.tilting_steps = None if data[11] == 0xFF else int(data[11])
                 params.motor_rotation = None if data[12] == 0xFF else bool(data[12])
 
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_MANUAL_POSITION,
-            size=5,
-            on_complete=make_cb(set_manual),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_MANUAL_POSITION,
+                size=5,
+                on_complete=make_cb(set_manual),
+            )
         )
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_COMFORT_POSITION,
-            size=2,
-            on_complete=make_cb(set_comfort),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_COMFORT_POSITION,
+                size=2,
+                on_complete=make_cb(set_comfort),
+            )
         )
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_COMMON_IS_ABSENT,
-            size=1,
-            on_complete=make_cb(set_is_absent),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_COMMON_IS_ABSENT,
+                size=1,
+                on_complete=make_cb(set_is_absent),
+            )
         )
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_COMFORT_AUTO_ENABLED,
-            size=1,
-            on_complete=make_cb(set_comfort_auto),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_COMFORT_AUTO_ENABLED,
+                size=1,
+                on_complete=make_cb(set_comfort_auto),
+            )
         )
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_ABSENT_POSITION,
-            size=2,
-            on_complete=make_cb(set_absent_scene),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_ABSENT_POSITION,
+                size=2,
+                on_complete=make_cb(set_absent_scene),
+            )
         )
-        self.mb8_read(
-            blind.snr_hex,
-            block=MOTOR_PARAM_BLOCK,
-            addr=ADDR_RUN_TIME_UP,
-            size=13,
-            on_complete=make_cb(set_product_settings),
+        msgs.append(
+            self.mb8_read(
+                blind.snr_hex,
+                block=MOTOR_PARAM_BLOCK,
+                addr=ADDR_RUN_TIME_UP,
+                size=13,
+                on_complete=make_cb(set_product_settings),
+            )
         )
 
-        if not done.wait(timeout):
+        if not self._wait_sent_msgs(msgs, done, timeout):
             _LOGGER.warning(
                 "WmsStick: read_motor_parameters: timeout for %s", blind.snr_hex
             )
@@ -1197,7 +1223,7 @@ class WmsStick:
                     params.max_angle = product_angle_from_byte(data[1])
             done.set()
 
-        self.mb8_read(
+        msg = self.mb8_read(
             blind.snr_hex,
             block=MOTOR_PARAM_BLOCK,
             addr=ADDR_SLAT_ROOF_MIN_ANGLE,
@@ -1205,7 +1231,7 @@ class WmsStick:
             on_complete=on_complete,
         )
 
-        if not done.wait(timeout) or result["failed"]:
+        if not self._wait_sent_msgs([msg], done, timeout) or result["failed"]:
             _LOGGER.warning(
                 "WmsStick: _read_slat_roof_angle_range: read failed for %s "
                 "(motor asleep?) - will retry after its next position reply",
@@ -1453,8 +1479,45 @@ class WmsStick:
         msg.on_end = lambda *_: done.set()
         self._enqueue(msg)
         threading.Timer(DELAY_MSG_PROC, self._process_queue).start()
-        if not done.wait(timeout):
+        if not self._wait_sent_msgs([msg], done, timeout):
             _LOGGER.warning("WmsStick: no ack for PAN switch to %s", pan_id)
+
+    def _wait_sent_msgs(
+        self, msgs: list, done: threading.Event, timeout: float
+    ) -> bool:
+        """Wait for ``done``; ``timeout`` counts from the first frame sent.
+
+        A synchronous caller queues its frames behind whatever is waiting
+        already - at startup a position poll for every device. Its answer
+        window therefore only starts once the first of ``msgs`` has gone out;
+        until then it waits up to ``SYNC_QUEUE_WAIT``. Frames still queued
+        when the caller gives up are taken out of the queue, so they are not
+        sent for nobody. Until now the window started at enqueue: a product
+        info read waited 3.6 s for its turn, timed out 0.6 s before it was
+        sent and dropped the answer that came 95 ms later - see issue #35.
+
+        Returns True if ``done`` was set in time.
+        """
+        live = [m for m in msgs if m is not None]
+        if not live:
+            # Device unknown (callback already ran) or a stubbed sender.
+            return done.wait(timeout)
+        queue_deadline = time.monotonic() + SYNC_QUEUE_WAIT
+        answer_deadline: Optional[float] = None
+        while not done.wait(SYNC_WAIT_SLICE):
+            now = time.monotonic()
+            if answer_deadline is None and any(m.com_ts is not None for m in live):
+                answer_deadline = now + timeout
+            deadline = (
+                answer_deadline if answer_deadline is not None else queue_deadline
+            )
+            if now >= deadline:
+                with self._queue_lock:
+                    self._msg_queue[:] = [
+                        q for q in self._msg_queue if not any(q is m for m in live)
+                    ]
+                return done.is_set()
+        return True
 
     def _mb8_read_sync(
         self,
@@ -1468,9 +1531,11 @@ class WmsStick:
     ) -> Optional[bytes]:
         """Synchronous MB8 block read - returns ``bytes`` on success, None on timeout.
 
-        ``retry``/``frame_timeout`` repeat the frame like a user command does
-        (see ``mb8_read``); ``timeout`` is then stretched to cover every
-        attempt, so a caller only has to size the per-frame window.
+        ``timeout`` counts from when the frame is sent, not from when it is
+        queued (see ``_wait_sent_msgs``). ``retry``/``frame_timeout`` repeat
+        the frame like a user command does (see ``mb8_read``); ``timeout`` is
+        then stretched to cover every attempt, so a caller only has to size
+        the per-frame window.
         """
         done = threading.Event()
         holder: dict = {"data": None, "error": None}
@@ -1486,7 +1551,7 @@ class WmsStick:
             per_frame = frame_timeout if frame_timeout is not None else DEFAULT_TIMEOUT
             timeout = max(timeout, (retry + 1) * (per_frame + DELAY_MSG_PROC) + 1.0)
 
-        self.mb8_read(
+        msg = self.mb8_read(
             snr_hex,
             block=block,
             addr=addr,
@@ -1495,7 +1560,7 @@ class WmsStick:
             retry=retry,
             timeout=frame_timeout,
         )
-        if not done.wait(timeout):
+        if not self._wait_sent_msgs([msg], done, timeout):
             _LOGGER.warning(
                 "mb8_read_sync: timeout block=%d addr=%d size=%d", block, addr, size
             )
@@ -1515,8 +1580,8 @@ class WmsStick:
                 holder["echo"] = msg_rcv["params"].get("data")
             done.set()
 
-        self.mb8_write(snr_hex, block=block, addr=addr, data=data, on_complete=cb)
-        if not done.wait(timeout):
+        msg = self.mb8_write(snr_hex, block=block, addr=addr, data=data, on_complete=cb)
+        if not self._wait_sent_msgs([msg], done, timeout):
             _LOGGER.warning(
                 "mb8_write_sync: timeout block=%d addr=%d len=%d",
                 block,

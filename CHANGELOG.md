@@ -243,6 +243,18 @@ All notable changes to this project will be documented in this file.
   forgotten that. For `socket://` ports TCP keepalive is switched on, so a
   gateway that drops off the network without closing the connection is
   noticed after about a minute instead of never. (issue #25)
+- **Parameter reads no longer time out while they wait in the queue.** A read
+  of a receiver's product info, motor parameters or firmware data waited for
+  its answer from the moment it was queued. At startup it queues behind a
+  position poll for every device, so on a larger installation it could time
+  out before it was even sent, and the answer that followed was dropped. The
+  receiver then stayed without a product type. The answer window now starts
+  when the frame is sent; a read that never gets its turn gives up after 30 s
+  and is taken out of the queue. (issue #35)
+- **The "WMS Position" sensor shows "unknown" when the receiver does.** When a
+  receiver answers with an unknown position (e.g. after taking over new run
+  times), the sensor kept showing the last known value while the cover entity
+  showed "unknown". It now shows "unknown" too. (issue #34)
 ## [1.8.0] - 2026-08-26
 
 ### Added
