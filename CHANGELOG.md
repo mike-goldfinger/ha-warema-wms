@@ -59,6 +59,11 @@ All notable changes to this project will be documented in this file.
   answering again.
 
 ### Fixed
+- **Move commands to products without slats no longer carry a slat angle.**
+  Roller shutters, awnings and other products without slats were sent a slat
+  angle with every move command. The angle byte is now marked as unused for
+  them. Products with slats and devices whose product type is unknown are
+  sent the angle as before. (issue #34)
 - **"Comfort position" now sets the comfort scene.** The motor parameter
   dialog wrote the comfort position and its slat angle into the first of the
   numbered scenes instead of the comfort scene that the comfort button on the
