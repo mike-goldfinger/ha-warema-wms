@@ -770,9 +770,17 @@ class WmsStick:
             if on_complete:
                 on_complete(error, msg_sent, msg_rcv)
 
+        # A product without slats has no angle axis. Its frame carries 0xFF
+        # ("not used") in the angle byte, as the valance bytes do on a product
+        # without a valance, instead of an angle the receiver has no use for.
+        # Only when the device is known to have no slats: an unidentified
+        # device keeps getting the angle.
+        has_slats = blind.is_with_blinds or has_slat_params(
+            blind.product_type, blind.is_with_blinds
+        )
         msg_params = {
             "pos": position,
-            "ang": angle,
+            "ang": angle if has_slats else None,
             "valance_1": valance_1,
             "valance_2": valance_2,
         }
