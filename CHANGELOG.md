@@ -2,7 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## [1.9.0] - 2026-12-23
+
+### Upgrade notes
+- **Weather station brightness has a new entity.** The old *Brightness (lx)*
+  entity is removed on the first weather broadcast after the update. It is
+  replaced by *Brightness* (0–100) and the new *Dusk* sensor (0–500), both
+  without a unit. Automations and dashboards that used the old entity need the
+  new one. All other weather-station entities keep their IDs.
+- **Weather station temperature jumps up by 5 °C.** Earlier versions read it
+  5 °C too low; the history is kept, so the graph shows a step at the update.
+- **Comfort position set with an earlier version.** It was stored in the wrong
+  scene. Set it again in the motor parameter dialog if you use the comfort
+  button.
 
 ### Added
 - **Device type `2D` (Actuator 24V UP) is now supported.** It is handled
@@ -94,7 +106,7 @@ All notable changes to this project will be documented in this file.
   under "Reset to not set", which also repairs devices where earlier versions
   wrote those values. When copying from a device that has them unset, they
   are ticked in advance and can be unticked. (issue #35)
-- **Changed motor parameters should now take effect without a power cycle.**
+- **Changed motor parameters now take effect without a power cycle.**
   New run times were written and read back fine, while the receiver kept
   positioning with the old ones. The new parameter block is now handed to the
   device through its transfer block, read back before it is committed, and the
@@ -141,7 +153,7 @@ All notable changes to this project will be documented in this file.
   command and its acknowledgement. It is now kept until the cover's own
   travel ends.
 - **Slat-roof tilt ran the wrong way and "100 %" was silently ignored.**
-  Three findings from the v1.9.0-beta.3 test on a Lamaxa L50 (issue #7):
+  Three findings from testing on a Lamaxa L50 (issue #7):
   - HA "0 % tilt" drove the roof fully *open* and "100 %" fully closed: a
     slat roof is closed (louvres flat) at its *minimum* angle, the opposite
     of a venetian blind. Slat roofs now map HA 0 % = closed = minimum angle,
@@ -164,8 +176,8 @@ All notable changes to this project will be documented in this file.
   previous command only replaced commands still waiting in the queue; the
   command already *in flight* kept retrying, and each retry was appended
   behind everything else - so the motor received the old target after the
-  new one, stopped and set off again. Reported on a Lamaxa L50 with
-  v1.9.0-beta.5 as "stopped responding and executed the stuff later" and
+  new one, stopped and set off again. Reported on a Lamaxa L50 as
+  "stopped responding and executed the stuff later" and
   "an intermediate stop before continuing" (issue #7). Now a newer command
   for the same device marks the in-flight move as superseded (no retry, a
   late reply is ignored), a retry of a user command keeps its place at the
@@ -273,6 +285,24 @@ All notable changes to this project will be documented in this file.
   receiver answers with an unknown position (e.g. after taking over new run
   times), the sensor kept showing the last known value while the cover entity
   showed "unknown". It now shows "unknown" too. (issue #34)
+
+### Known issues
+- **Slat roofs (Lamellendach).** The integrated lighting of a slat roof may
+  still not be found by "Add a device by serial number", and a slat-roof motor
+  may stop answering position polls after closing. Both are open in issues #8
+  and #7; feedback from slat-roof owners is welcome there.
+- **Position "unknown" after changing run times.** When the receiver takes
+  over new run times it drops its position reference right away, without
+  moving. The cover shows "unknown" until the next full open or close, after
+  which positions are valid again. This is the receiver's own behaviour.
+  (issue #34)
+- **Receivers with weak reception.** If a receiver stops answering in the
+  middle of a travel, the cover is no longer shown as opening or closing after
+  20 seconds and keeps the last position it reported (e.g. "open 32 %") until
+  the receiver answers again. The `responding` attribute shows when this
+  happens; *Measure connection quality* helps to find receivers that are out
+  of range.
+
 ## [1.8.0] - 2026-08-26
 
 ### Added
