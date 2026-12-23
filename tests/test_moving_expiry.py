@@ -14,6 +14,8 @@ Covered here:
    as not responding; the next reply reports it as responding again.
 4. An unchanged state is reported again after STATE_REPORT_INTERVAL, and
    not before.
+5. When the silent travel is one of ours and was acknowledged, its target
+   is reported as the position (``position_assumed``) until a poll answers.
 """
 
 import os
@@ -201,6 +203,101 @@ class MovingExpiryTest(unittest.TestCase):
 
         self._poll(answer)
         self.assertEqual(len(self.reports), 1)
+
+    # 5. -----------------------------------------------------------------
+    def _own_travel(self, target: int, acknowledged: bool = True) -> None:
+        """Command a travel to ``target``; optionally acknowledge it."""
+        self.stick.blind_set_position(self.blind.snr, target, 100)
+        self.stick._current_msg = self.stick._msg_queue.pop(0)
+        if acknowledged:
+            self.stick._handle_received_msg(
+                {
+                    "msg_type": "blindMoveToPosResponse",
+                    "snr": self.blind.snr_hex,
+                    "snr_num": self.blind.snr,
+                    "params": {},
+                }
+            )
+        else:
+            self.stick._current_msg = None
+
+    def test_silent_own_travel_assumes_its_target(self):
+        self._poll({"position": 0, "angle": 0, "moving": False})
+        self._own_travel(100)
+        self._poll({"position": 32, "angle": 0, "moving": True})
+        self.reports.clear()
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+
+        with self.assertLogs(stick_mod._LOGGER, level="WARNING") as logs:
+            self.assertTrue(self.stick._expire_moving(self.blind))
+        self.assertIn("assuming it reached its target 100", logs.output[0])
+
+        self.assertEqual(len(self.reports), 1)
+        self.assertFalse(self.reports[0]["moving"])
+        self.assertEqual(self.reports[0]["position"], 100)
+        self.assertTrue(self.reports[0]["position_assumed"])
+
+    def test_next_answer_replaces_the_assumed_position(self):
+        self._poll({"position": 0, "angle": 0, "moving": False})
+        self._own_travel(100)
+        self._poll({"position": 32, "angle": 0, "moving": True})
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+        self.stick._expire_moving(self.blind)
+        self.reports.clear()
+
+        # The blind did not get all the way: the answer wins.
+        self._poll({"position": 80, "angle": 0, "moving": False})
+        self.assertEqual(self.reports[-1]["position"], 80)
+        self.assertFalse(self.reports[-1]["position_assumed"])
+        self.assertFalse(self.blind.position_assumed)
+
+    def test_confirming_answer_is_reported_to_clear_the_flag(self):
+        self._poll({"position": 0, "angle": 0, "moving": False})
+        self._own_travel(100)
+        self._poll({"position": 32, "angle": 0, "moving": True})
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+        self.stick._expire_moving(self.blind)
+        self.reports.clear()
+
+        # Same position as assumed: still reported, now as a reading.
+        self._poll({"position": 100, "angle": 0, "moving": False})
+        self.assertEqual(len(self.reports), 1)
+        self.assertEqual(self.reports[0]["position"], 100)
+        self.assertFalse(self.reports[0]["position_assumed"])
+
+    def test_unacknowledged_travel_keeps_the_last_position(self):
+        self._poll({"position": 32, "angle": 0, "moving": True})
+        self._own_travel(100, acknowledged=False)
+        self.reports.clear()
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+
+        self.assertTrue(self.stick._expire_moving(self.blind))
+        self.assertEqual(self.reports[0]["position"], 32)
+        self.assertFalse(self.reports[0]["position_assumed"])
+
+    def test_travel_started_elsewhere_keeps_the_last_position(self):
+        # No command of ours: a wall switch started this travel.
+        self._poll({"position": 45, "angle": 0, "moving": True})
+        self.reports.clear()
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+
+        with self.assertLogs(stick_mod._LOGGER, level="WARNING") as logs:
+            self.stick._expire_moving(self.blind)
+        self.assertIn("keeping its last reported position 45", logs.output[0])
+        self.assertEqual(self.reports[0]["position"], 45)
+        self.assertFalse(self.reports[0]["position_assumed"])
+
+    def test_stop_forgets_the_target(self):
+        self._poll({"position": 0, "angle": 0, "moving": False})
+        self._own_travel(100)
+        self._poll({"position": 32, "angle": 0, "moving": True})
+        self.stick.blind_stop(self.blind.snr)
+        self.reports.clear()
+        self._silence(stick_mod.MOVING_REPLY_TIMEOUT + 1)
+
+        self.stick._expire_moving(self.blind)
+        self.assertEqual(self.reports[0]["position"], 32)
+        self.assertFalse(self.reports[0]["position_assumed"])
 
 
 if __name__ == "__main__":

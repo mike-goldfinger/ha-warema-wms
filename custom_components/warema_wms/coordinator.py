@@ -58,6 +58,9 @@ class BlindState:
     # False once the device has left a run of position polls unanswered; the
     # other fields then show the last state it reported.
     responding: bool = True
+    # True while position is the target of our own travel, assumed after the
+    # device went silent mid-travel; cleared by its next answer.
+    position_assumed: bool = False
 
     def __eq__(self, other: Any) -> bool:
         """Compare two BlindState objects for equality."""
@@ -72,6 +75,7 @@ class BlindState:
             and self.valance_1 == other.valance_1
             and self.valance_2 == other.valance_2
             and self.responding == other.responding
+            and self.position_assumed == other.position_assumed
         )
 
 
@@ -701,6 +705,7 @@ class WaremaCoordinator(DataUpdateCoordinator[dict[int, BlindState]]):
                 valance_1=valance_1,
                 valance_2=valance_2,
                 responding=payload.get("responding", True),
+                position_assumed=payload.get("position_assumed", False),
             )
 
             # Hand over only this device's new state; merging it into

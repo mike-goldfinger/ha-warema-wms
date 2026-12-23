@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+- **A cover that goes silent during a travel now shows the travel's target.**
+  When a receiver stopped answering in the middle of a travel started from
+  Home Assistant, the cover stopped showing it as moving after 20 seconds and
+  kept the last position it had heard, e.g. "open 32 %" for a blind that had
+  in fact closed. The receiver drives the motor on its own once it has
+  acknowledged the command, so the cover now shows the target of that travel
+  instead, with the new attribute `position_assumed` set to `true`. The next
+  answer from the receiver replaces it with the real position. A travel
+  started with a wall switch or remote has no known target and keeps the last
+  reported position as before.
+- **Connection quality values survive a restart.** The four link-quality and
+  signal-strength sensors showed "unknown" after every restart of Home
+  Assistant until the measurement was run again. They now keep the last
+  measured values, and their `measured_at`, until the next measurement.
+
 ## [1.9.0] - 2026-12-23
 
 ### Upgrade notes
