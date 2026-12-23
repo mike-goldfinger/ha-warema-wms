@@ -730,6 +730,9 @@ class WaremaCover(CoordinatorEntity[WaremaCoordinator], CoverEntity):
             # False when the motor has left about a minute of position polls
             # unanswered; position and tilt then show its last known state.
             "responding": state.responding if state else True,
+            # True when the device went silent during a travel of ours and
+            # the position shown is that travel's target, not a reading.
+            "position_assumed": state.position_assumed if state else False,
         }
 
 

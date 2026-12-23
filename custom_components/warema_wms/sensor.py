@@ -12,6 +12,7 @@ import logging
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
@@ -488,11 +489,15 @@ class WaremaMotorInfoSensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
         return getattr(params, self._attr_key, None)
 
 
-class WaremaConnectionQualitySensor(CoordinatorEntity[WaremaCoordinator], SensorEntity):
+class WaremaConnectionQualitySensor(
+    CoordinatorEntity[WaremaCoordinator], RestoreSensor
+):
     """Diagnostic sensor for one value of the last link measurement.
 
     Unknown until the device's "Measure connection quality" button has been
-    pressed once; keeps the last result afterwards.
+    pressed once; keeps the last result afterwards, also across a restart of
+    Home Assistant (the value and its ``measured_at`` are restored until the
+    next measurement replaces them).
     """
 
     _attr_has_entity_name = True
@@ -517,6 +522,23 @@ class WaremaConnectionQualitySensor(CoordinatorEntity[WaremaCoordinator], Sensor
         self._attr_translation_key = translation_key
         self._attr_icon = icon
         self._attr_unique_id = f"{DOMAIN}_{snr_hex}_connection_{attr}"
+        self._restored_value: int | None = None
+        self._restored_measured_at: float | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last measurement after a restart."""
+        await super().async_added_to_hass()
+        last_data = await self.async_get_last_sensor_data()
+        if last_data is not None and last_data.native_value is not None:
+            try:
+                self._restored_value = int(float(last_data.native_value))
+            except (TypeError, ValueError):
+                self._restored_value = None
+        last_state = await self.async_get_last_state()
+        if self._restored_value is not None and last_state is not None:
+            measured_at = last_state.attributes.get("measured_at")
+            if isinstance(measured_at, (int, float)):
+                self._restored_measured_at = float(measured_at)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -530,15 +552,17 @@ class WaremaConnectionQualitySensor(CoordinatorEntity[WaremaCoordinator], Sensor
     def native_value(self) -> int | None:
         result = self.coordinator.connection_quality.get(self._snr)
         if result is None:
-            return None
+            return self._restored_value
         return getattr(result, self._field)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         result = self.coordinator.connection_quality.get(self._snr)
-        if result is None:
-            return {}
-        return {"measured_at": result.measured_at}
+        if result is not None:
+            return {"measured_at": result.measured_at}
+        if self._restored_measured_at is not None:
+            return {"measured_at": self._restored_measured_at}
+        return {}
 
 
 class WaremaProductTypeSensor(SensorEntity):

@@ -191,6 +191,17 @@ class CoordinatorMergeTest(unittest.TestCase):
         self.assertEqual(data[bedroom].position, 7)
         self.assertTrue(data[bedroom].moving)
 
+    def test_assumed_position_flag_reaches_the_state(self):
+        self.coordinator._wms_callback(
+            None, _report(1, 100, moving=False, position_assumed=True)
+        )
+        self.loop.run_pending()
+        self.assertTrue(self.coordinator.data[1].position_assumed)
+
+        self.coordinator._wms_callback(None, _report(1, 100, moving=False))
+        self.loop.run_pending()
+        self.assertFalse(self.coordinator.data[1].position_assumed)
+
     def test_nothing_is_merged_outside_the_event_loop(self):
         self.coordinator._wms_callback(None, _report(1, 50, moving=False))
 

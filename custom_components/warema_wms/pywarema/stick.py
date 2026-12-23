@@ -332,6 +332,9 @@ class Blind:
     # Set while the "moving" expiry has fired and no reply has come in since,
     # so the warning is logged once per silence, not every watch interval.
     moving_expired: bool = False
+    # True while the reported position is the target of our own travel,
+    # assumed by the "moving" expiry, and no poll has confirmed it yet.
+    position_assumed: bool = False
     # time.monotonic() of the last state report to the callback.
     last_report_ts: float = 0.0
 
@@ -659,7 +662,11 @@ class WmsStick:
                 )
                 if not new_pos.moving:
                     self._clear_move_target(blind, poll_sent_ts=msg_sent.com_ts)
-                self._update_blind_pos(blind, new_pos)
+                # A real answer replaces an assumed position; report it even
+                # when it matches, so the flag is cleared downstream too.
+                was_assumed = blind.position_assumed
+                blind.position_assumed = False
+                self._update_blind_pos(blind, new_pos, force=was_assumed)
                 # The motor just answered, so it is awake: a good moment to
                 # fetch its real tilt range if the startup read missed it
                 # (slat-roof motors sleep through most reads) - see issue #7.
@@ -2396,6 +2403,14 @@ class WmsStick:
         also catches the second case. The travel target is deliberately
         kept: the blind may well still be travelling, we just cannot tell.
 
+        If the travel is one of ours and was acknowledged, its target is
+        reported as the position (``position_assumed``): the receiver drives
+        the motor on its own once it has the command, so the target is a far
+        better guess than the last position heard mid-travel ("open 32 %"
+        for a blind that closed). The next answered poll replaces it. A
+        travel started elsewhere (wall switch, remote) has no known target
+        and keeps the last reported position.
+
         Returns True when the flag was dropped.
         """
         if not blind.pos_current.moving or blind.moving_expired:
@@ -2411,21 +2426,28 @@ class WmsStick:
         if current is not None:
             age = time.time() - current.com_ts if current.com_ts else 0.0
             in_flight = f"{current.cmd} snr={current.snr} for {age:.1f} s"
+        current_pos = blind.pos_current
+        target = blind.move_target if blind.move_target_ack_ts is not None else None
+        if target is not None:
+            outcome = f"assuming it reached its target {target}"
+        else:
+            outcome = f"keeping its last reported position {current_pos.pos}"
         _LOGGER.warning(
             "WmsStick: %s still counted as moving but silent for %.0f s "
             "(%d unanswered polls, %d queued, in flight: %s) - no longer "
-            "reporting it as moving",
+            "reporting it as moving, %s",
             blind.snr_hex,
             silent_for,
             blind.poll_failures,
             queue_len,
             in_flight,
+            outcome,
         )
-        current_pos = blind.pos_current
+        blind.position_assumed = target is not None
         self._update_blind_pos(
             blind,
             BlindPosition(
-                pos=current_pos.pos,
+                pos=current_pos.pos if target is None else target,
                 ang=current_pos.ang,
                 moving=False,
                 valance_1=current_pos.valance_1,
@@ -2469,6 +2491,7 @@ class WmsStick:
                         "valance_1": blind.pos_current.valance_1,
                         "valance_2": blind.pos_current.valance_2,
                         "responding": blind.responding,
+                        "position_assumed": blind.position_assumed,
                     },
                 },
             )
